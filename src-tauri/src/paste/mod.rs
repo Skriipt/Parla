@@ -31,6 +31,10 @@ const CLIPBOARD_TO_PASTE_DELAY: Duration = Duration::from_millis(50);
 /// Delai minimum avant restore du clipboard (VoiceInk L39 : max(setting, 0.25)).
 const MIN_RESTORE_DELAY: Duration = Duration::from_millis(250);
 
+/// Identify only our own simulated keystrokes to the global keyboard hook.
+#[cfg(windows)]
+pub(crate) const PASTE_INPUT_TAG: usize = 0x5041_524C;
+
 /// HWND de la fenetre cible (l'app sous le curseur) sauvegarde au moment
 /// du start de l'enregistrement. Restaure juste avant le SendInput Ctrl+V
 /// pour que ce soit l'app cible qui recoit le coup, pas la mini-recorder
@@ -163,7 +167,7 @@ fn send_ctrl_v() -> Result<()> {
                     wScan: scan,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: PASTE_INPUT_TAG,
                 },
             },
         }

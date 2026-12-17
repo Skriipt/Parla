@@ -175,17 +175,15 @@ fn start(app: &AppHandle, manager: &Arc<HotkeyManager>, state: &tauri::State<Rec
                 warn!("start streaming: {e}");
             }
         });
-        manager.mark_recording_state(true);
         true
     } else if let Err(e) = start_recording_core(app, state, None) {
         warn!("start_recording via hotkey: {e}");
         // L'enregistrement n'a pas demarre : desarme les raccourcis Power Mode.
         keyboard_hook::set_power_shortcut_count(0);
-        manager.mark_recording_state(false);
+        manager.mark_stopped();
         mini_recorder::close(app);
         false
     } else {
-        manager.mark_recording_state(true);
         true
     };
     // Arme le raccourci d'annulation personnalise (hook) pour la duree de
@@ -225,7 +223,7 @@ fn stop(app: &AppHandle, manager: &Arc<HotkeyManager>, state: &tauri::State<Reco
     // et le raccourci d'annulation personnalise.
     keyboard_hook::set_power_shortcut_count(0);
     keyboard_hook::set_recording_active(false);
-    manager.mark_recording_state(false);
+    manager.mark_stopped();
 }
 
 fn cancel(app: &AppHandle, manager: &Arc<HotkeyManager>, state: &tauri::State<RecorderState>) {
@@ -244,7 +242,7 @@ fn cancel(app: &AppHandle, manager: &Arc<HotkeyManager>, state: &tauri::State<Re
     // raccourci d'annulation personnalise.
     keyboard_hook::set_power_shortcut_count(0);
     keyboard_hook::set_recording_active(false);
-    manager.mark_recording_state(false);
+    manager.mark_stopped();
     mini_recorder::close(app);
     crate::tray::refresh(app);
 }
