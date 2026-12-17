@@ -307,7 +307,7 @@ export const api = {
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
   startRecording: (deviceName: string | null) =>
     invoke<RecordingStarted>("start_recording", { deviceName }),
-  stopRecording: (runPipeline = false) =>
+  stopRecording: (runPipeline?: boolean) =>
     invoke<RecordingStopped>("stop_recording", { runPipeline }),
   cancelRecording: () => invoke<void>("cancel_recording"),
   getAudioMeter: () => invoke<AudioMeter>("get_audio_meter"),

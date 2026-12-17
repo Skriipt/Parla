@@ -5,6 +5,7 @@
 // - Nous utilisons AppLocalData/Recordings/{uuid}.wav
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -17,6 +18,7 @@ use crate::audio::{
     list_input_devices, recorder::ChunkCallback, AudioDeviceInfo, AudioMeter, AudioRecorder,
     RecorderConfig, RecorderHandle,
 };
+use crate::paste::{self, PasteTarget};
 use crate::transcription::{cloud::streaming::StreamingHandle, engine, pipeline};
 
 /// The panel can also make a WAV without starting a dictation session.
@@ -25,15 +27,45 @@ pub enum CaptureMode {
     Dictation(Option<StreamingHandle>),
 }
 
-pub struct ActiveRecording {
+impl CaptureMode {
+    fn should_transcribe(&self, requested: Option<bool>) -> bool {
+        requested.unwrap_or(matches!(self, Self::Dictation(_)))
+    }
+}
+
+struct ActiveRecording {
     recorder: RecorderHandle,
     mode: CaptureMode,
+    session: RecordingSession,
+}
+
+/// Keep exclusive ownership of the overlay and Power Mode until delivery
+/// and cleanup finish. Never block the UI waiting for another recording.
+pub struct RecordingSession {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    pub target: PasteTarget,
 }
 
 /// Publish the recorder and its optional stream together. A stop or cancel
 /// takes both, even if it comes from a different UI than the start.
 #[derive(Default)]
-pub struct RecorderState(pub Mutex<Option<ActiveRecording>>);
+pub struct RecorderState {
+    active: Mutex<Option<ActiveRecording>>,
+    session: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl RecorderState {
+    pub fn reserve(&self, target: PasteTarget) -> Option<RecordingSession> {
+        Some(RecordingSession {
+            _guard: self.session.clone().try_lock_owned().ok()?,
+            target,
+        })
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.active.lock().is_some()
+    }
+}
 
 #[derive(Debug, Serialize, Clone)]
 pub struct RecordingStarted {
@@ -57,7 +89,11 @@ pub fn start_recording(
     state: State<'_, RecorderState>,
     device_name: Option<String>,
 ) -> Result<RecordingStarted, String> {
-    start_recording_core(&app, &state, device_name, CaptureMode::Manual).map_err(|e| e.to_string())
+    let session = state
+        .reserve(paste::remember_foreground())
+        .ok_or("PARLA_ERR:recordingInProgress")?;
+    start_recording_core(&app, &state, device_name, CaptureMode::Manual, session)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -66,7 +102,7 @@ pub fn stop_recording(
     state: State<'_, RecorderState>,
     #[allow(non_snake_case)] runPipeline: Option<bool>,
 ) -> Result<RecordingStopped, String> {
-    stop_recording_core(&app, &state, runPipeline.unwrap_or(true)).map_err(|e| e.to_string())
+    stop_recording_core(&app, &state, runPipeline).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -77,7 +113,7 @@ pub fn cancel_recording(app: AppHandle, state: State<'_, RecorderState>) -> Resu
 #[tauri::command]
 pub fn get_audio_meter(state: State<'_, RecorderState>) -> AudioMeter {
     state
-        .0
+        .active
         .lock()
         .as_ref()
         .map(|active| active.recorder.current_meter())
@@ -86,7 +122,7 @@ pub fn get_audio_meter(state: State<'_, RecorderState>) -> AudioMeter {
 
 #[tauri::command]
 pub fn is_recording(state: State<'_, RecorderState>) -> bool {
-    state.0.lock().is_some()
+    state.is_recording()
 }
 
 /// Bouton d'enregistrement de la bulle (VoiceInk RecorderRecordButton) :
@@ -105,12 +141,8 @@ pub fn start_recording_core(
     state: &RecorderState,
     device_name: Option<String>,
     mode: CaptureMode,
+    session: RecordingSession,
 ) -> anyhow::Result<RecordingStarted> {
-    let mut guard = state.0.lock();
-    if guard.is_some() {
-        anyhow::bail!("un enregistrement est deja en cours");
-    }
-
     // Start cue, played before the microphone capture begins so it never
     // leaks into the recording (VoiceInk SoundManager.playStartSound). On the
     // hotkey path the system mute is deferred ~250ms (audio/mute.rs) so the
@@ -133,7 +165,7 @@ pub fn start_recording_core(
     let on_chunk: Option<ChunkCallback> = match &mode {
         CaptureMode::Dictation(Some(stream)) => {
             let tx = stream.audio_sender();
-            Some(std::sync::Arc::new(move |chunk| {
+            Some(Arc::new(move |chunk| {
                 let _ = tx.send(chunk);
             }))
         }
@@ -143,8 +175,11 @@ pub fn start_recording_core(
     if matches!(mode, CaptureMode::Dictation(_)) {
         engine::arm_recording(app);
     }
-    *guard = Some(ActiveRecording { recorder, mode });
-    drop(guard);
+    *state.active.lock() = Some(ActiveRecording {
+        recorder,
+        mode,
+        session,
+    });
 
     info!(recording_id = %id, path = %wav_path.display(), "Enregistrement demarre");
 
@@ -159,9 +194,9 @@ pub fn start_recording_core(
 pub fn stop_recording_core(
     app: &AppHandle,
     state: &RecorderState,
-    run_pipeline: bool,
+    run_pipeline: Option<bool>,
 ) -> anyhow::Result<RecordingStopped> {
-    let (path, mode) = finish_capture(app, state)?
+    let (path, mode, session) = finish_capture(app, state)?
         .ok_or_else(|| anyhow::anyhow!("aucun enregistrement en cours"))?;
     info!(path = %path.display(), "Enregistrement termine");
     // The stop cue is NOT played here. Like VoiceInk (playStopSound at the
@@ -172,12 +207,12 @@ pub fn stop_recording_core(
         wav_path: path.to_string_lossy().into_owned(),
     };
     let _ = app.emit("recording:stopped", stopped.clone());
-    if run_pipeline {
+    if mode.should_transcribe(run_pipeline) {
         let stream = match mode {
             CaptureMode::Manual => None,
             CaptureMode::Dictation(stream) => stream,
         };
-        pipeline::run_after_recording(app.clone(), path, stream);
+        pipeline::run_after_recording(app.clone(), path, stream, session);
     } else if matches!(mode, CaptureMode::Dictation(_)) {
         engine::dismiss(app);
     }
@@ -187,8 +222,8 @@ pub fn stop_recording_core(
 fn finish_capture(
     app: &AppHandle,
     state: &RecorderState,
-) -> anyhow::Result<Option<(PathBuf, CaptureMode)>> {
-    let Some(active) = state.0.lock().take() else {
+) -> anyhow::Result<Option<(PathBuf, CaptureMode, RecordingSession)>> {
+    let Some(active) = state.active.lock().take() else {
         return Ok(None);
     };
     let dictation = matches!(active.mode, CaptureMode::Dictation(_));
@@ -201,11 +236,11 @@ fn finish_capture(
             engine::dismiss(app);
         }
     })?;
-    Ok(Some((path, active.mode)))
+    Ok(Some((path, active.mode, active.session)))
 }
 
 pub fn cancel_recording_core(app: &AppHandle, state: &RecorderState) -> anyhow::Result<()> {
-    let Some((path, mode)) = finish_capture(app, state)? else {
+    let Some((path, mode, _session)) = finish_capture(app, state)? else {
         return Ok(());
     };
     if matches!(mode, CaptureMode::Dictation(_)) {
@@ -233,4 +268,28 @@ pub fn recordings_dir(app: &AppHandle) -> anyhow::Result<PathBuf> {
     let dir = base.join("Recordings");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_stop_defaults_to_the_original_capture_mode() {
+        assert!(!CaptureMode::Manual.should_transcribe(None));
+        assert!(CaptureMode::Dictation(None).should_transcribe(None));
+        assert!(!CaptureMode::Dictation(None).should_transcribe(Some(false)));
+        assert!(CaptureMode::Manual.should_transcribe(Some(true)));
+    }
+
+    #[test]
+    fn session_stays_reserved_during_processing_and_releases_on_drop() {
+        let state = RecorderState::default();
+        let session = state.reserve(PasteTarget::default()).unwrap();
+        let processing = pipeline::Delivery::Paste(session);
+        assert!(!state.is_recording());
+        assert!(state.reserve(PasteTarget::default()).is_none());
+        drop(processing);
+        assert!(state.reserve(PasteTarget::default()).is_some());
+    }
 }

@@ -134,10 +134,28 @@ fn cleanup_plan(s: &RetentionSettings) -> Result<Option<(CleanupMode, DateTime<U
 }
 
 pub fn run_once(app: &AppHandle) {
+    run_cleanup(app, &load(app));
+}
+
+/// A pending WAV was protected during the last sweep. Honor zero retention
+/// when the job finishes instead of waiting for the next daily pass.
+pub fn after_transcription(app: &AppHandle) {
+    let settings = load(app);
+    let immediate = if settings.transcription_cleanup {
+        settings.transcription_retention_minutes == 0
+    } else {
+        settings.audio_cleanup && settings.audio_retention_days == 0
+    };
+    if immediate {
+        run_cleanup(app, &settings);
+    }
+}
+
+fn run_cleanup(app: &AppHandle, settings: &RetentionSettings) {
     let Some(db) = app.try_state::<Database>() else {
         return;
     };
-    let (mode, cutoff) = match cleanup_plan(&load(app)) {
+    let (mode, cutoff) = match cleanup_plan(settings) {
         Ok(Some(plan)) => plan,
         Ok(None) => return,
         Err(e) => {

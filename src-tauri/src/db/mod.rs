@@ -22,6 +22,11 @@ impl Database {
         let path = db_path(app)?;
         let conn = Connection::open(&path).with_context(|| format!("ouverture DB {}", path.display()))?;
         schema::init(&conn)?;
+        // Before the recorder starts, pending entries can only be from an
+        // interrupted run. Make them eligible for normal retention again.
+        if let Err(e) = transcription::recover_interrupted(&conn) {
+            tracing::warn!("history recovery failed: {e}");
+        }
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 }

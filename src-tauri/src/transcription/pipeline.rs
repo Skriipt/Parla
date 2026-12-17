@@ -15,6 +15,7 @@ use tokio::task;
 use tracing::{info, warn};
 
 use crate::audio::feedback::{self, Cue};
+use crate::commands::recording::RecordingSession;
 use crate::db::{transcription as history_repo, word_replacement as word_repo, Database};
 use crate::enhancement::prompt_detection;
 use crate::enhancement::prompts as prompt_store;
@@ -68,9 +69,8 @@ pub struct PipelineEvent {
 /// - `CopyOnly` : presse-papiers uniquement, pas de Ctrl+V ni d'espace
 ///   final ni de son "stop" (VoiceInk LastTranscriptionService
 ///   .retryLastTranscription -> ClipboardManager.copyToClipboard).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
-    Paste,
+    Paste(RecordingSession),
     CopyOnly,
 }
 
@@ -282,8 +282,13 @@ async fn finalize_streaming_session(
     finalize_text(app, text, duration_ms, job).await
 }
 
-pub fn run_after_recording(app: AppHandle, wav_path: PathBuf, stream: Option<StreamingHandle>) {
-    spawn_pipeline(app, wav_path, stream, Delivery::Paste);
+pub fn run_after_recording(
+    app: AppHandle,
+    wav_path: PathBuf,
+    stream: Option<StreamingHandle>,
+    session: RecordingSession,
+) {
+    spawn_pipeline(app, wav_path, stream, Delivery::Paste(session));
 }
 
 /// Retry copies the result without sending Ctrl+V or closing the recorder.
@@ -320,20 +325,19 @@ fn spawn_pipeline(
                     duration_ms: None,
                 },
             );
-            if delivery == Delivery::CopyOnly {
+            if matches!(job.delivery, Delivery::CopyOnly) {
                 let _ = app.emit("tray:notice", format!("Retry failed: {e}"));
             }
-        } else if delivery == Delivery::CopyOnly {
+        } else if matches!(job.delivery, Delivery::CopyOnly) {
             let _ = app.emit("tray:notice", "Retry done, copied to clipboard");
         }
 
+        crate::history::cleanup::after_transcription(&app);
         unload_inference_models(&app);
-        if delivery == Delivery::Paste {
+        if matches!(job.delivery, Delivery::Paste(_)) {
             // Let the overlay receive the final events before closing.
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            if !crate::hotkeys::keyboard_hook::is_recording_active() {
-                super::engine::dismiss(&app);
-            }
+            super::engine::dismiss(&app);
         }
     });
 }
@@ -784,13 +788,7 @@ async fn finalize_text(
         },
     );
 
-    if job.delivery == Delivery::CopyOnly {
-        // Retry : presse-papiers uniquement, texte brut sans espace final.
-        let copy_text = text.clone();
-        task::spawn_blocking(move || crate::paste::copy_to_clipboard(&copy_text))
-            .await
-            .map_err(|e| anyhow!("task join: {e}"))??;
-    } else {
+    if let Delivery::Paste(session) = &job.delivery {
         let append_space = get_append_trailing_space(app);
         let restore = get_restore_clipboard(app);
         let final_text = if append_space {
@@ -799,8 +797,8 @@ async fn finalize_text(
             text.clone()
         };
 
-        let final_text_clone = final_text.clone();
-        task::spawn_blocking(move || paste_at_cursor(&final_text_clone, restore, None))
+        let target = session.target;
+        task::spawn_blocking(move || paste_at_cursor(target, &final_text, restore, None))
             .await
             .map_err(|e| anyhow!("task join: {e}"))??;
 
@@ -809,6 +807,12 @@ async fn finalize_text(
         // Only reached for non-empty transcriptions (empty text returns earlier),
         // so the cue doubles as a "text inserted" confirmation.
         feedback::play(app, Cue::Stop);
+    } else {
+        // Retry : presse-papiers uniquement, texte brut sans espace final.
+        let copy_text = text.clone();
+        task::spawn_blocking(move || crate::paste::copy_to_clipboard(&copy_text))
+            .await
+            .map_err(|e| anyhow!("task join: {e}"))??;
     }
 
     let _ = app.emit(

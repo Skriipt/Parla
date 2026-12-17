@@ -428,9 +428,10 @@ function RetentionForm() {
     const next = {
       ...settings,
       transcription_retention_minutes: Number(data.get("minutes") || NaN),
-      audio_retention_days: Number(data.get("days") ?? settings.audio_retention_days),
+      audio_retention_days: Number(data.get("days") || NaN),
     };
-    if (![next.transcription_retention_minutes, next.audio_retention_days].every(Number.isSafeInteger)) return;
+    if (!Number.isSafeInteger(next.transcription_retention_minutes) ||
+        !Number.isSafeInteger(next.audio_retention_days)) return;
     setSaving(true);
     setError("");
     try {
@@ -482,13 +483,11 @@ function RetentionForm() {
           <input
             type="number"
             name="days"
-            key={String(settings.transcription_cleanup)}
             aria-label={t("history.retentionSentenceC")}
             required
             min={0}
             max={Number.MAX_SAFE_INTEGER}
             defaultValue={settings.audio_retention_days}
-            disabled={settings.transcription_cleanup}
             className="h-7 w-16 rounded-md border border-input bg-background px-2 text-xs"
           />
           {t("history.retentionSentenceD")}

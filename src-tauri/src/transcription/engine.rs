@@ -73,7 +73,7 @@ pub fn toggle_from_ui(app: &AppHandle) {
     };
     let manager = mgr.0.clone();
     let state = app.state::<RecorderState>();
-    let recording = state.0.lock().is_some();
+    let recording = state.is_recording();
     if recording {
         stop(app, &state);
     } else if start(app, &manager, &state) {
@@ -141,15 +141,13 @@ fn start(
     manager: &Arc<HotkeyManager>,
     state: &tauri::State<RecorderState>,
 ) -> bool {
-    if state.0.lock().is_some() {
-        manager.mark_stopped();
+    let Some(session) = state.reserve(paste::remember_foreground()) else {
+        if !state.is_recording() || !keyboard_hook::is_recording_active() {
+            manager.mark_stopped();
+        }
         return false;
-    }
+    };
     let _ = app.emit("hotkey:action", "start");
-    // Sauvegarde le HWND de l'app actuellement focus AVANT d'ouvrir
-    // la mini-recorder (qui peut voler le focus). On le restaure
-    // juste avant Ctrl+V au moment du paste.
-    paste::remember_foreground();
     // Ouvre la fenetre mini-recorder EN PREMIER pour que le webview
     // ait le temps de charger pendant l'init du recorder audio. Sans
     // ca, la pill n'apparait qu'au stop (le HTML/JS prend ~500ms a
@@ -175,8 +173,9 @@ fn start(
             )
         })
         .transpose();
-    let started = stream
-        .and_then(|stream| start_recording_core(app, state, None, CaptureMode::Dictation(stream)));
+    let started = stream.and_then(|stream| {
+        start_recording_core(app, state, None, CaptureMode::Dictation(stream), session)
+    });
     if let Err(e) = started {
         warn!("start_recording via hotkey: {e}");
         manager.mark_stopped();
@@ -213,7 +212,7 @@ pub fn dismiss(app: &AppHandle) {
 
 fn stop(app: &AppHandle, state: &RecorderState) {
     let _ = app.emit("hotkey:action", "stop");
-    if let Err(e) = stop_recording_core(app, state, true) {
+    if let Err(e) = stop_recording_core(app, state, None) {
         warn!("stop_recording via hotkey: {e}");
     }
 }

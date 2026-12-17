@@ -87,14 +87,14 @@ pub fn paste_last(app: &AppHandle, enhanced: bool) -> Result<()> {
     // La fenetre au premier plan est celle ou l'utilisateur a presse le
     // raccourci : c'est elle qui doit recevoir le Ctrl+V, pas la derniere
     // cible memorisee au dernier enregistrement.
-    paste::remember_foreground();
+    let target = paste::remember_foreground();
     let restore = pipeline::get_restore_clipboard(app);
     let app = app.clone();
     std::thread::Builder::new()
         .name("parla-paste-last".into())
         .spawn(move || {
             std::thread::sleep(PASTE_DELAY);
-            match paste::paste_at_cursor(&text, restore, None) {
+            match paste::paste_at_cursor(target, &text, restore, None) {
                 Ok(()) => info!(enhanced, chars = text.len(), "Last transcription pasted"),
                 Err(e) => {
                     warn!(error = %e, "paste last transcription failed");
@@ -111,7 +111,7 @@ pub fn paste_last(app: &AppHandle, enhanced: bool) -> Result<()> {
 pub fn retry_last(app: &AppHandle) -> Result<()> {
     if app
         .try_state::<RecorderState>()
-        .map(|s| s.0.lock().is_some())
+        .map(|s| s.is_recording())
         .unwrap_or(false)
     {
         anyhow::bail!("PARLA_ERR:recordingInProgress");
