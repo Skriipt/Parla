@@ -241,7 +241,7 @@
     "retentionSentenceB": "minuto(s). 0 = eliminar inmediatamente.",
     "retentionSentenceC": "Eliminar solo los WAV despues de",
     "retentionSentenceD": "dia(s).",
-    "retentionHelp": "Solo un modo activo a la vez (la eliminacion de transcripciones sustituye a la eliminacion solo-audio). Ejecucion al inicio y cada 24h.",
+    "retentionHelp": "Al guardar se eliminan de inmediato los elementos caducados. La limpieza también se ejecuta al iniciar y cada 24 horas. La eliminación de transcripciones tiene prioridad.",
     "search": "Buscar...",
     "selectedCount": "{{count}} seleccionado(s)",
     "deselect": "Deseleccionar",
