@@ -168,12 +168,12 @@ pub fn mark_enhanced(conn: &Connection, id: &str, f: &EnhanceFields<'_>) -> Resu
 }
 
 pub fn mark_failed(conn: &Connection, id: &str, err: &str) -> Result<()> {
-    // VoiceInk encode l'erreur dans text si la transcription elle-meme a
-    // echoue. On suit la meme convention.
+    // Delivery can fail after recognition succeeded. Keep the saved text
+    // available for a manual copy if the clipboard or Ctrl+V failed.
     conn.execute(
         "UPDATE transcriptions
          SET status = 'failed', text = ?1
-         WHERE id = ?2",
+         WHERE id = ?2 AND status = 'pending'",
         params![format!("Transcription Failed: {err}"), id],
     )?;
     Ok(())
@@ -445,6 +445,27 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::schema::init(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn late_delivery_error_preserves_text_and_does_not_affect_a_concurrent_retry() {
+        let conn = history();
+        let first = insert_pending(&conn, None, None).unwrap();
+        let retry = insert_pending(&conn, None, None).unwrap();
+        let fields = TranscribeFields {
+            text: "synthetic text",
+            ..Default::default()
+        };
+        mark_transcribed(&conn, &first, &fields).unwrap();
+        mark_failed(&conn, &retry, "recognition failed").unwrap();
+        mark_failed(&conn, &first, "paste failed").unwrap();
+        let saved = get(&conn, &first).unwrap().unwrap();
+        assert_eq!(saved.status, TranscriptionStatus::Completed);
+        assert_eq!(saved.text, fields.text);
+        assert_eq!(
+            get(&conn, &retry).unwrap().unwrap().status,
+            TranscriptionStatus::Failed
+        );
     }
 
     #[test]

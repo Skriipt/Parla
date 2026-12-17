@@ -13,12 +13,10 @@
 //   ensure_open de la mini-recorder (UI), begin_session PowerMode,
 //   capture ecran + OCR (background).
 // - Choisir le chemin streaming cloud vs recording local selon la source.
-// - Au stop : basculer vers pipeline::finalize_streaming_session (si
-//   streaming) ou pipeline::run_after_recording (WAV sur disque).
+// - Au stop : lancer le pipeline commun au streaming et au WAV local.
 // - Au cancel : purger la session streaming, stop audio, end_session
 //   PowerMode, fermer la mini-recorder.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager};
@@ -27,10 +25,8 @@ use tracing::warn;
 use crate::audio::mute as system_mute;
 use crate::commands::hotkey::HotkeyManagerState;
 use crate::commands::recording::{
-    cancel_recording_core, start_recording_core, start_recording_core_with_chunk,
-    stop_recording_core, RecorderState,
+    cancel_recording_core, start_recording_core, stop_recording_core, CaptureMode, RecorderState,
 };
-use crate::commands::streaming::StreamingSessionState;
 use crate::history::last_transcription;
 use crate::hotkeys::keyboard_hook::{self, UtilityAction};
 use crate::hotkeys::manager::{HotkeyAction, HotkeyManager};
@@ -48,8 +44,13 @@ pub fn handle_hotkey_action(app: &AppHandle, manager: &Arc<HotkeyManager>, actio
         HotkeyAction::StartRecording => {
             start(app, manager, &state);
         }
-        HotkeyAction::StopRecording => stop(app, manager, &state),
-        HotkeyAction::CancelRecording => cancel(app, manager, &state),
+        HotkeyAction::StopRecording => stop(app, &state),
+        HotkeyAction::CancelRecording => {
+            let _ = app.emit("hotkey:action", "cancel");
+            if let Err(e) = cancel_recording_core(app, &state) {
+                warn!("cancel_recording via hotkey: {e}");
+            }
+        }
         HotkeyAction::EnterHandsFree => {
             let _ = app.emit("hotkey:action", "hands-free");
         }
@@ -74,7 +75,7 @@ pub fn toggle_from_ui(app: &AppHandle) {
     let state = app.state::<RecorderState>();
     let recording = state.0.lock().is_some();
     if recording {
-        stop(app, &manager, &state);
+        stop(app, &state);
     } else if start(app, &manager, &state) {
         manager.mark_started_externally();
     }
@@ -135,7 +136,15 @@ fn select_power_mode(app: &AppHandle, index: usize) {
 
 /// Demarre un cycle d'enregistrement. Retourne `true` si la capture (ou la
 /// session streaming) a effectivement demarre.
-fn start(app: &AppHandle, manager: &Arc<HotkeyManager>, state: &tauri::State<RecorderState>) -> bool {
+fn start(
+    app: &AppHandle,
+    manager: &Arc<HotkeyManager>,
+    state: &tauri::State<RecorderState>,
+) -> bool {
+    if state.0.lock().is_some() {
+        manager.mark_stopped();
+        return false;
+    }
     let _ = app.emit("hotkey:action", "start");
     // Sauvegarde le HWND de l'app actuellement focus AVANT d'ouvrir
     // la mini-recorder (qui peut voler le focus). On le restaure
@@ -154,134 +163,57 @@ fn start(app: &AppHandle, manager: &Arc<HotkeyManager>, state: &tauri::State<Rec
     if let Some(session) = power_mode::session::begin_session(app) {
         let _ = app.emit("power_mode:active", &session);
     }
-    // Arme les raccourcis Alt+chiffre de selection Power Mode pour la duree
-    // de l'enregistrement (VoiceInk : shortcuts actifs tant que le recorder
-    // est visible). count = nombre de profils actives adressables ; 0 laisse
-    // les touches Alt+chiffre passer normalement a l'app cible.
-    keyboard_hook::set_power_shortcut_count(power_mode::session::enabled_configs(app).len());
-    // Capture + OCR de la fenetre active (background). Remplit
-    // le cache consomme par l'enhancement service pour le bloc
-    // <CURRENT_WINDOW_CONTEXT>. No-op si la feature est desactivee.
-    screen_context::service::trigger_capture(app);
-    // Mute the default audio output so notifications / videos / calls
-    // don't bleed into the dictation (VoiceInk MediaController). No-op
-    // if the feature is disabled. Restored in stop() / cancel().
-    system_mute::engage(app);
-    // Determine si on utilise le streaming cloud.
-    let started = if let Some((provider, model)) = pipeline::active_streaming_target(app) {
-        let app_bg = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = start_with_streaming(app_bg.clone(), provider, model).await {
-                warn!("start streaming: {e}");
-            }
-        });
-        true
-    } else if let Err(e) = start_recording_core(app, state, None) {
+    // Prepare the channels synchronously so a queued key release cannot
+    // overtake startup. The WebSocket handshake runs in the provider task.
+    let stream = pipeline::active_streaming_target(app)
+        .map(|(provider, model)| {
+            pipeline::start_streaming_session(
+                app.clone(),
+                provider,
+                model,
+                pipeline::get_language(app),
+            )
+        })
+        .transpose();
+    let started = stream
+        .and_then(|stream| start_recording_core(app, state, None, CaptureMode::Dictation(stream)));
+    if let Err(e) = started {
         warn!("start_recording via hotkey: {e}");
-        // L'enregistrement n'a pas demarre : desarme les raccourcis Power Mode.
-        keyboard_hook::set_power_shortcut_count(0);
         manager.mark_stopped();
-        mini_recorder::close(app);
-        false
-    } else {
-        true
-    };
-    // Arme le raccourci d'annulation personnalise (hook) pour la duree de
-    // l'enregistrement (VoiceInk : monitor actif tant que le recorder est
-    // visible) et rafraichit le menu tray (mode actif).
-    keyboard_hook::set_recording_active(started);
+        dismiss(app);
+        let _ = app.emit("tray:notice", e.to_string());
+        return false;
+    }
+    screen_context::service::trigger_capture(app);
     crate::tray::refresh(app);
-    started
+    true
 }
 
-fn stop(app: &AppHandle, manager: &Arc<HotkeyManager>, state: &tauri::State<RecorderState>) {
-    let _ = app.emit("hotkey:action", "stop");
-    // Restore system audio (respects audio_resumption_delay_secs).
+/// Only arm after the recorder is ready. A missing microphone or provider
+/// key must never schedule a deferred mute.
+pub fn arm_recording(app: &AppHandle) {
+    system_mute::engage(app);
+    keyboard_hook::set_power_shortcut_count(power_mode::session::enabled_configs(app).len());
+    keyboard_hook::set_recording_active(true);
+}
+
+pub fn disarm_recording(app: &AppHandle) {
     system_mute::release(app);
-    // Streaming actif ?
-    let streaming = app.state::<StreamingSessionState>();
-    let streaming_handle = streaming.0.lock().take();
-    match stop_recording_core(app, state) {
-        Ok(stopped) => {
-            if let Some(handle) = streaming_handle {
-                let app_bg = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) =
-                        pipeline::finalize_streaming_session(app_bg, handle).await
-                    {
-                        warn!("finalize streaming: {e}");
-                    }
-                });
-            } else {
-                let wav_path = PathBuf::from(&stopped.wav_path);
-                pipeline::run_after_recording(app.clone(), wav_path);
-            }
-        }
-        Err(e) => warn!("stop_recording via hotkey: {e}"),
-    }
-    // Fin d'enregistrement : desarme les raccourcis Alt+chiffre Power Mode
-    // et le raccourci d'annulation personnalise.
     keyboard_hook::set_power_shortcut_count(0);
     keyboard_hook::set_recording_active(false);
-    manager.mark_stopped();
+    app.state::<HotkeyManagerState>().0.mark_stopped();
 }
 
-fn cancel(app: &AppHandle, manager: &Arc<HotkeyManager>, state: &tauri::State<RecorderState>) {
-    let _ = app.emit("hotkey:action", "cancel");
-    system_mute::release(app);
-    // Purge eventuelle session streaming (elle retournera un final
-    // mais on l'ignore puisque le user a annule).
-    let streaming = app.state::<StreamingSessionState>();
-    let _ = streaming.0.lock().take();
-    if let Err(e) = cancel_recording_core(app, state) {
-        warn!("cancel_recording via hotkey: {e}");
-    }
+pub fn dismiss(app: &AppHandle) {
+    mini_recorder::close(app);
     power_mode::session::end_session(app);
     let _ = app.emit("power_mode:active", serde_json::Value::Null);
-    // Annulation : desarme les raccourcis Alt+chiffre Power Mode et le
-    // raccourci d'annulation personnalise.
-    keyboard_hook::set_power_shortcut_count(0);
-    keyboard_hook::set_recording_active(false);
-    manager.mark_stopped();
-    mini_recorder::close(app);
     crate::tray::refresh(app);
 }
 
-/// Demarre simultanement la session WebSocket streaming et le recorder audio.
-/// Le callback on_chunk capture directement l'UnboundedSender du handle
-/// (clone) pour eviter le double-lookup state + mutex a chaque chunk audio
-/// (hot-path a 30-100 Hz).
-async fn start_with_streaming(
-    app: AppHandle,
-    provider: String,
-    model: String,
-) -> anyhow::Result<()> {
-    let language = pipeline::get_language(&app);
-    let handle = pipeline::start_streaming_session(
-        app.clone(),
-        provider.clone(),
-        model.clone(),
-        language,
-    )
-    .await?;
-
-    // Ligne history pending (avant le start recording pour que l'UI puisse
-    // deja la voir).
-    pipeline::insert_pending_streaming_row(&app, &provider, &model);
-
-    // Capture le sender avant de deposer le handle : le callback ne touche
-    // jamais le state Tauri.
-    let audio_tx = handle.audio_sender();
-    let on_chunk: std::sync::Arc<dyn Fn(Vec<i16>) + Send + Sync> =
-        std::sync::Arc::new(move |chunk: Vec<i16>| {
-            let _ = audio_tx.send(chunk);
-        });
-
-    // Le handle vit dans le state pour stop/cancel.
-    let state = app.state::<StreamingSessionState>();
-    *state.0.lock() = Some(handle);
-
-    let recorder_state = app.state::<RecorderState>();
-    start_recording_core_with_chunk(&app, &recorder_state, None, Some(on_chunk))?;
-    Ok(())
+fn stop(app: &AppHandle, state: &RecorderState) {
+    let _ = app.emit("hotkey:action", "stop");
+    if let Err(e) = stop_recording_core(app, state, true) {
+        warn!("stop_recording via hotkey: {e}");
+    }
 }

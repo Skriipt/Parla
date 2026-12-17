@@ -17,10 +17,23 @@ use crate::audio::{
     list_input_devices, recorder::ChunkCallback, AudioDeviceInfo, AudioMeter, AudioRecorder,
     RecorderConfig, RecorderHandle,
 };
+use crate::transcription::{cloud::streaming::StreamingHandle, engine, pipeline};
 
-/// Etat partage du recorder courant.
+/// The panel can also make a WAV without starting a dictation session.
+pub enum CaptureMode {
+    Manual,
+    Dictation(Option<StreamingHandle>),
+}
+
+pub struct ActiveRecording {
+    recorder: RecorderHandle,
+    mode: CaptureMode,
+}
+
+/// Publish the recorder and its optional stream together. A stop or cancel
+/// takes both, even if it comes from a different UI than the start.
 #[derive(Default)]
-pub struct RecorderState(pub Mutex<Option<RecorderHandle>>);
+pub struct RecorderState(pub Mutex<Option<ActiveRecording>>);
 
 #[derive(Debug, Serialize, Clone)]
 pub struct RecordingStarted {
@@ -44,7 +57,7 @@ pub fn start_recording(
     state: State<'_, RecorderState>,
     device_name: Option<String>,
 ) -> Result<RecordingStarted, String> {
-    start_recording_core(&app, &state, device_name).map_err(|e| e.to_string())
+    start_recording_core(&app, &state, device_name, CaptureMode::Manual).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -53,21 +66,11 @@ pub fn stop_recording(
     state: State<'_, RecorderState>,
     #[allow(non_snake_case)] runPipeline: Option<bool>,
 ) -> Result<RecordingStopped, String> {
-    let stopped = stop_recording_core(&app, &state).map_err(|e| e.to_string())?;
-    if runPipeline.unwrap_or(true) {
-        crate::transcription::pipeline::run_after_recording(
-            app.clone(),
-            std::path::PathBuf::from(&stopped.wav_path),
-        );
-    }
-    Ok(stopped)
+    stop_recording_core(&app, &state, runPipeline.unwrap_or(true)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn cancel_recording(
-    app: AppHandle,
-    state: State<'_, RecorderState>,
-) -> Result<(), String> {
+pub fn cancel_recording(app: AppHandle, state: State<'_, RecorderState>) -> Result<(), String> {
     cancel_recording_core(&app, &state).map_err(|e| e.to_string())
 }
 
@@ -77,7 +80,7 @@ pub fn get_audio_meter(state: State<'_, RecorderState>) -> AudioMeter {
         .0
         .lock()
         .as_ref()
-        .map(|h| h.current_meter())
+        .map(|active| active.recorder.current_meter())
         .unwrap_or_default()
 }
 
@@ -101,17 +104,7 @@ pub fn start_recording_core(
     app: &AppHandle,
     state: &RecorderState,
     device_name: Option<String>,
-) -> anyhow::Result<RecordingStarted> {
-    start_recording_core_with_chunk(app, state, device_name, None)
-}
-
-/// Variante permettant de passer un callback qui recoit chaque chunk audio
-/// Int16 16 kHz mono (utilise pour le streaming cloud).
-pub fn start_recording_core_with_chunk(
-    app: &AppHandle,
-    state: &RecorderState,
-    device_name: Option<String>,
-    on_chunk: Option<ChunkCallback>,
+    mode: CaptureMode,
 ) -> anyhow::Result<RecordingStarted> {
     let mut guard = state.0.lock();
     if guard.is_some() {
@@ -137,8 +130,20 @@ pub fn start_recording_core_with_chunk(
         output_path: wav_path.clone(),
     };
 
-    let handle = AudioRecorder::start(config, on_chunk)?;
-    *guard = Some(handle);
+    let on_chunk: Option<ChunkCallback> = match &mode {
+        CaptureMode::Dictation(Some(stream)) => {
+            let tx = stream.audio_sender();
+            Some(std::sync::Arc::new(move |chunk| {
+                let _ = tx.send(chunk);
+            }))
+        }
+        _ => None,
+    };
+    let recorder = AudioRecorder::start(config, on_chunk)?;
+    if matches!(mode, CaptureMode::Dictation(_)) {
+        engine::arm_recording(app);
+    }
+    *guard = Some(ActiveRecording { recorder, mode });
     drop(guard);
 
     info!(recording_id = %id, path = %wav_path.display(), "Enregistrement demarre");
@@ -154,13 +159,10 @@ pub fn start_recording_core_with_chunk(
 pub fn stop_recording_core(
     app: &AppHandle,
     state: &RecorderState,
+    run_pipeline: bool,
 ) -> anyhow::Result<RecordingStopped> {
-    let mut guard = state.0.lock();
-    let Some(handle) = guard.take() else {
-        anyhow::bail!("aucun enregistrement en cours");
-    };
-    drop(guard);
-    let path = handle.stop()?;
+    let (path, mode) = finish_capture(app, state)?
+        .ok_or_else(|| anyhow::anyhow!("aucun enregistrement en cours"))?;
     info!(path = %path.display(), "Enregistrement termine");
     // The stop cue is NOT played here. Like VoiceInk (playStopSound at the
     // paste site), it fires at the end of the pipeline once the text is
@@ -170,21 +172,50 @@ pub fn stop_recording_core(
         wav_path: path.to_string_lossy().into_owned(),
     };
     let _ = app.emit("recording:stopped", stopped.clone());
+    if run_pipeline {
+        let stream = match mode {
+            CaptureMode::Manual => None,
+            CaptureMode::Dictation(stream) => stream,
+        };
+        pipeline::run_after_recording(app.clone(), path, stream);
+    } else if matches!(mode, CaptureMode::Dictation(_)) {
+        engine::dismiss(app);
+    }
     Ok(stopped)
 }
 
-pub fn cancel_recording_core(
+fn finish_capture(
     app: &AppHandle,
     state: &RecorderState,
-) -> anyhow::Result<()> {
-    let mut guard = state.0.lock();
-    let Some(handle) = guard.take() else {
+) -> anyhow::Result<Option<(PathBuf, CaptureMode)>> {
+    let Some(active) = state.0.lock().take() else {
+        return Ok(None);
+    };
+    let dictation = matches!(active.mode, CaptureMode::Dictation(_));
+    if dictation {
+        engine::disarm_recording(app);
+    }
+    let path = active.recorder.stop().inspect_err(|_| {
+        let _ = app.emit("recording:cancelled", ());
+        if dictation {
+            engine::dismiss(app);
+        }
+    })?;
+    Ok(Some((path, active.mode)))
+}
+
+pub fn cancel_recording_core(app: &AppHandle, state: &RecorderState) -> anyhow::Result<()> {
+    let Some((path, mode)) = finish_capture(app, state)? else {
         return Ok(());
     };
-    drop(guard);
-    let path = handle.stop()?;
+    if matches!(mode, CaptureMode::Dictation(_)) {
+        engine::dismiss(app);
+    }
     if let Err(e) = std::fs::remove_file(&path) {
-        warn!("Impossible de supprimer l'enregistrement annule {}: {e}", path.display());
+        warn!(
+            "Impossible de supprimer l'enregistrement annule {}: {e}",
+            path.display()
+        );
     }
     info!(path = %path.display(), "Enregistrement annule");
     // Cancel / ESC cue (VoiceInk SoundManager.playEscSound). Only when there

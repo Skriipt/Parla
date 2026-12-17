@@ -107,8 +107,7 @@ pub fn paste_last(app: &AppHandle, enhanced: bool) -> Result<()> {
 }
 
 /// Retranscrit le dernier fichier audio avec le modele courant et copie le
-/// resultat. Refuse pendant un enregistrement (le pipeline partage l'etat
-/// de session d'historique).
+/// resultat. Refuse pendant un enregistrement.
 pub fn retry_last(app: &AppHandle) -> Result<()> {
     if app
         .try_state::<RecorderState>()

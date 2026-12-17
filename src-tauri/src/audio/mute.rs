@@ -46,6 +46,21 @@ struct State {
     session: u64,
 }
 
+impl State {
+    fn restore_owned(&mut self, mut unmute: impl FnMut(&str) -> Result<()>) {
+        self.muted_devices.retain(|id| match unmute(id) {
+            Ok(()) => {
+                debug!("system audio restored");
+                false
+            }
+            Err(e) => {
+                warn!(error = %e, "unmute failed");
+                true // retry on the next release
+            }
+        });
+    }
+}
+
 fn state() -> &'static Mutex<State> {
     static STATE: OnceLock<Mutex<State>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(State::default()))
@@ -59,9 +74,7 @@ pub fn is_enabled(app: &AppHandle) -> bool {
 }
 
 pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<()> {
-    let store = app
-        .store(STORE_FILE)
-        .map_err(|e| anyhow!("store: {e}"))?;
+    let store = app.store(STORE_FILE).map_err(|e| anyhow!("store: {e}"))?;
     store.set(KEY_ENABLED, serde_json::Value::Bool(enabled));
     store.save().map_err(|e| anyhow!("store save: {e}"))
 }
@@ -78,9 +91,7 @@ pub fn resumption_delay(app: &AppHandle) -> Duration {
 
 pub fn set_resumption_delay(app: &AppHandle, secs: f64) -> Result<()> {
     let clamped = secs.clamp(0.0, 10.0);
-    let store = app
-        .store(STORE_FILE)
-        .map_err(|e| anyhow!("store: {e}"))?;
+    let store = app.store(STORE_FILE).map_err(|e| anyhow!("store: {e}"))?;
     store.set(
         KEY_DELAY,
         serde_json::Value::Number(
@@ -175,18 +186,16 @@ pub fn release(app: &AppHandle) {
             // ownership and its own release will restore the endpoints.
             return;
         }
-        let owned: Vec<String> = s.muted_devices.iter().cloned().collect();
-        for id in owned {
-            match set_endpoint_muted(&id, false) {
-                Ok(()) => {
-                    s.muted_devices.remove(&id);
-                    debug!("system audio restored");
-                }
-                // Kept for the next release (device unplugged, etc.).
-                Err(e) => warn!(error = %e, "unmute failed, will retry on next release"),
-            }
-        }
+        s.restore_owned(|id| set_endpoint_muted(id, false));
     });
+}
+
+/// The async resumption delay may outlive the app. Invalidate pending tasks
+/// and restore owned endpoints synchronously before the process exits.
+pub fn release_on_exit() {
+    let mut s = state().lock();
+    s.session = s.session.wrapping_add(1);
+    s.restore_owned(|id| set_endpoint_muted(id, false));
 }
 
 #[cfg(windows)]
@@ -266,7 +275,9 @@ mod windows_audio {
 
     fn device_id(device: &IMMDevice) -> Result<String> {
         unsafe {
-            let raw = device.GetId().map_err(|e| anyhow!("IMMDevice::GetId: {e}"))?;
+            let raw = device
+                .GetId()
+                .map_err(|e| anyhow!("IMMDevice::GetId: {e}"))?;
             let id = raw.to_string();
             CoTaskMemFree(Some(raw.0 as *const _));
             id.map_err(|e| anyhow!("endpoint id utf16: {e}"))
@@ -310,7 +321,25 @@ mod windows_audio {
 
 #[cfg(test)]
 mod tests {
-    use super::should_take_ownership;
+    use super::{should_take_ownership, State};
+
+    #[test]
+    fn exit_retries_only_endpoints_that_did_not_restore() {
+        let mut state = State::default();
+        state
+            .muted_devices
+            .extend(["speaker".into(), "headset".into()]);
+        state.restore_owned(|id| {
+            anyhow::ensure!(id != "headset", "unplugged");
+            Ok(())
+        });
+        assert_eq!(state.muted_devices.len(), 1);
+        state.restore_owned(|id| {
+            assert_eq!(id, "headset");
+            Ok(())
+        });
+        assert!(state.muted_devices.is_empty());
+    }
 
     #[test]
     fn never_takes_ownership_of_an_already_muted_endpoint() {
