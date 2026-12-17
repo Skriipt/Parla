@@ -167,13 +167,21 @@ pub fn mark_enhanced(conn: &Connection, id: &str, f: &EnhanceFields<'_>) -> Resu
     Ok(())
 }
 
+pub fn recover_interrupted(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE transcriptions SET status = 'failed', text = 'Transcription Failed: Interrupted'
+         WHERE status = 'pending'",
+        [],
+    )?)
+}
+
 pub fn mark_failed(conn: &Connection, id: &str, err: &str) -> Result<()> {
-    // VoiceInk encode l'erreur dans text si la transcription elle-meme a
-    // echoue. On suit la meme convention.
+    // Delivery can fail after recognition succeeded. Keep the saved text
+    // available for a manual copy if the clipboard or Ctrl+V failed.
     conn.execute(
         "UPDATE transcriptions
          SET status = 'failed', text = ?1
-         WHERE id = ?2",
+         WHERE id = ?2 AND status = 'pending'",
         params![format!("Transcription Failed: {err}"), id],
     )?;
     Ok(())
@@ -237,9 +245,8 @@ pub fn list_page(
             }
         }
         (None, None) => {
-            let mut stmt = conn.prepare(
-                "SELECT * FROM transcriptions ORDER BY timestamp DESC LIMIT ?1",
-            )?;
+            let mut stmt =
+                conn.prepare("SELECT * FROM transcriptions ORDER BY timestamp DESC LIMIT ?1")?;
             let mut rows = stmt.query(params![limit])?;
             while let Some(row) = rows.next()? {
                 push(row)?;
@@ -262,16 +269,21 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<TranscriptionRecord>> {
 }
 
 pub fn delete(conn: &Connection, id: &str) -> Result<Option<String>> {
-    // Renvoie audio_file_name si existait (pour purger le WAV en amont).
-    let wav: Option<String> = conn
+    // A retry shares its WAV with the original transcription.
+    let tx = conn.unchecked_transaction()?;
+    let wav: Option<String> = tx
         .query_row(
-            "SELECT audio_file_name FROM transcriptions WHERE id = ?1",
+            "SELECT audio_file_name FROM transcriptions AS item WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM transcriptions AS other
+                             WHERE other.id != ?1
+                             AND other.audio_file_name = item.audio_file_name COLLATE NOCASE)",
             params![id],
             |r| r.get::<_, Option<String>>(0),
         )
         .optional()?
         .flatten();
-    conn.execute("DELETE FROM transcriptions WHERE id = ?1", params![id])?;
+    tx.execute("DELETE FROM transcriptions WHERE id = ?1", params![id])?;
+    tx.commit()?;
     Ok(wav)
 }
 
@@ -342,8 +354,7 @@ pub fn aggregate_transcription_metrics(
         stmt.query_map(params![c], map)?
             .collect::<rusqlite::Result<_>>()?
     } else {
-        stmt.query_map([], map)?
-            .collect::<rusqlite::Result<_>>()?
+        stmt.query_map([], map)?.collect::<rusqlite::Result<_>>()?
     };
     Ok(rows)
 }
@@ -385,67 +396,163 @@ pub fn aggregate_enhancement_metrics(
         stmt.query_map(params![c], map)?
             .collect::<rusqlite::Result<_>>()?
     } else {
-        stmt.query_map([], map)?
-            .collect::<rusqlite::Result<_>>()?
+        stmt.query_map([], map)?.collect::<rusqlite::Result<_>>()?
     };
     Ok(rows)
 }
 
-/// Supprime les transcriptions plus vieilles que `older_than`. Renvoie
-/// les audio_file_name supprimees (pour purge des WAV).
-pub fn delete_older_than(
-    conn: &Connection,
-    older_than: DateTime<Utc>,
-) -> Result<Vec<String>> {
-    let ts = older_than.to_rfc3339();
-    let mut stmt = conn.prepare(
-        "SELECT audio_file_name FROM transcriptions
-         WHERE timestamp < ?1 AND audio_file_name IS NOT NULL",
-    )?;
-    let wavs: Vec<String> = stmt
-        .query_map(params![ts], |r| r.get::<_, Option<String>>(0))?
-        .filter_map(|r| r.ok().flatten())
-        .collect();
-    drop(stmt);
-    conn.execute(
-        "DELETE FROM transcriptions WHERE timestamp < ?1",
-        params![ts],
-    )?;
-    Ok(wavs)
+#[derive(Clone, Copy)]
+pub enum CleanupMode {
+    Transcriptions,
+    AudioOnly,
 }
 
-/// Efface uniquement le audio_file_name des lignes plus vieilles que
-/// `older_than` (pour le mode audio-only cleanup, aligne VoiceInk).
-pub fn clear_audio_older_than(
+/// Return the changed row count separately from WAVs that lost their last
+/// reference. Streaming entries and retries can change without freeing a file.
+pub fn prune(
     conn: &Connection,
     older_than: DateTime<Utc>,
-) -> Result<Vec<String>> {
+    mode: CleanupMode,
+) -> Result<(usize, Vec<String>)> {
     let ts = older_than.to_rfc3339();
-    let mut stmt = conn.prepare(
-        "SELECT audio_file_name FROM transcriptions
-         WHERE timestamp < ?1 AND audio_file_name IS NOT NULL",
+    let tx = conn.unchecked_transaction()?;
+    let mut stmt = tx.prepare(
+        "SELECT audio_file_name COLLATE NOCASE FROM transcriptions
+         WHERE timestamp < ?1 AND status != 'pending' AND audio_file_name IS NOT NULL
+         EXCEPT SELECT audio_file_name FROM transcriptions WHERE timestamp >= ?1 OR status = 'pending'",
     )?;
-    let wavs: Vec<String> = stmt
-        .query_map(params![ts], |r| r.get::<_, Option<String>>(0))?
-        .filter_map(|r| r.ok().flatten())
-        .collect();
+    let wavs = stmt
+        .query_map([&ts], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
     drop(stmt);
-    conn.execute(
-        "UPDATE transcriptions SET audio_file_name = NULL
-         WHERE timestamp < ?1",
-        params![ts],
-    )?;
-    Ok(wavs)
+    let sql = match mode {
+        CleanupMode::Transcriptions => {
+            "DELETE FROM transcriptions WHERE timestamp < ?1 AND status != 'pending'"
+        }
+        CleanupMode::AudioOnly => {
+            "UPDATE transcriptions SET audio_file_name = NULL
+             WHERE timestamp < ?1 AND status != 'pending' AND audio_file_name IS NOT NULL"
+        }
+    };
+    let changed = tx.execute(sql, [ts])?;
+    tx.commit()?;
+    Ok((changed, wavs))
 }
 
 /// Liste tous les audio_file_name references (pour l'orphan sweep).
 pub fn all_audio_file_names(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT audio_file_name FROM transcriptions WHERE audio_file_name IS NOT NULL",
-    )?;
-    let out: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, Option<String>>(0))?
-        .filter_map(|r| r.ok().flatten())
-        .collect();
-    Ok(out)
+    let mut stmt = conn
+        .prepare("SELECT audio_file_name FROM transcriptions WHERE audio_file_name IS NOT NULL")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::schema::init(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn late_delivery_error_preserves_text_and_does_not_affect_a_concurrent_retry() {
+        let conn = history();
+        let first = insert_pending(&conn, None, None).unwrap();
+        let retry = insert_pending(&conn, None, None).unwrap();
+        let fields = TranscribeFields {
+            text: "synthetic text",
+            ..Default::default()
+        };
+        mark_transcribed(&conn, &first, &fields).unwrap();
+        mark_failed(&conn, &retry, "recognition failed").unwrap();
+        mark_failed(&conn, &first, "paste failed").unwrap();
+        let saved = get(&conn, &first).unwrap().unwrap();
+        assert_eq!(saved.status, TranscriptionStatus::Completed);
+        assert_eq!(saved.text, fields.text);
+        assert_eq!(
+            get(&conn, &retry).unwrap().unwrap().status,
+            TranscriptionStatus::Failed
+        );
+    }
+
+    #[test]
+    fn deleting_a_retry_keeps_the_original_audio_until_the_last_reference() {
+        let conn = history();
+        let original = insert_pending(&conn, Some("shared.wav"), None).unwrap();
+        let retry = insert_pending(&conn, Some("shared.wav"), None).unwrap();
+        assert_eq!(delete(&conn, &retry).unwrap(), None);
+        assert_eq!(
+            delete(&conn, &original).unwrap().as_deref(),
+            Some("shared.wav")
+        );
+        assert_eq!(delete(&conn, &original).unwrap(), None);
+    }
+
+    #[test]
+    fn retention_keeps_shared_audio_and_only_returns_each_expired_file_once() {
+        for audio_only in [false, true] {
+            let conn = history();
+            for name in ["shared.wav", "expired.wav", "expired.wav"] {
+                insert_pending(&conn, Some(name), None).unwrap();
+            }
+            conn.execute(
+                "UPDATE transcriptions SET timestamp = '2000-01-01T00:00:00Z', status = 'completed'",
+                [],
+            )
+            .unwrap();
+            let cutoff = Utc::now() - chrono::Duration::days(1);
+            let retry = insert_pending(&conn, Some("shared.wav"), None).unwrap();
+            mark_transcribed(&conn, &retry, &TranscribeFields::default()).unwrap();
+            let mode = if audio_only {
+                CleanupMode::AudioOnly
+            } else {
+                CleanupMode::Transcriptions
+            };
+            let (changed, files) = prune(&conn, cutoff, mode).unwrap();
+            assert_eq!(changed, 3);
+            assert_eq!(files, ["expired.wav"]);
+            assert_eq!(count(&conn).unwrap(), if audio_only { 4 } else { 1 });
+            assert_eq!(all_audio_file_names(&conn).unwrap(), ["shared.wav"]);
+            assert_eq!(prune(&conn, cutoff, mode).unwrap(), (0, vec![]));
+            assert_eq!(
+                delete(&conn, &retry).unwrap().as_deref(),
+                Some("shared.wav")
+            );
+        }
+    }
+
+    #[test]
+    fn immediate_cleanup_protects_a_pending_retry_until_completion() {
+        for mode in [CleanupMode::AudioOnly, CleanupMode::Transcriptions] {
+            let conn = history();
+            let first = insert_pending(&conn, Some("shared.wav"), None).unwrap();
+            mark_failed(&conn, &first, "retry").unwrap();
+            let retry = insert_pending(&conn, Some("shared.wav"), None).unwrap();
+            let cutoff = Utc::now() + chrono::Duration::seconds(1);
+            assert_eq!(prune(&conn, cutoff, mode).unwrap(), (1, vec![]));
+            let row = get(&conn, &retry).unwrap().unwrap();
+            assert_eq!(row.audio_file_name.as_deref(), Some("shared.wav"));
+            if matches!(mode, CleanupMode::Transcriptions) {
+                mark_transcribed(&conn, &retry, &TranscribeFields::default()).unwrap();
+            } else {
+                assert_eq!(recover_interrupted(&conn).unwrap(), 1);
+            }
+            assert_eq!(
+                prune(&conn, cutoff, mode).unwrap(),
+                (1, vec!["shared.wav".into()])
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_reference_list_is_an_error() {
+        let conn = history();
+        insert_pending(&conn, Some("valid.wav"), None).unwrap();
+        conn.execute("UPDATE transcriptions SET audio_file_name = x'ff'", [])
+            .unwrap();
+        assert!(all_audio_file_names(&conn).is_err());
+    }
 }

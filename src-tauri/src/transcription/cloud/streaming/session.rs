@@ -32,12 +32,14 @@ pub async fn connect_ws(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 > {
-    let url_for_err = req.uri().to_string();
+    // Query parameters can include the user's vocabulary. Errors may be
+    // persisted in history, so only include the host.
+    let host = req.uri().host().unwrap_or("provider").to_owned();
     match tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req)).await {
         Ok(Ok((stream, _))) => Ok(stream),
-        Ok(Err(e)) => Err(anyhow!("ws connect {url_for_err}: {e}")),
+        Ok(Err(e)) => Err(anyhow!("ws connect {host}: {e}")),
         Err(_) => Err(anyhow!(
-            "timeout: ws connect {url_for_err} (>{}s)",
+            "timeout: ws connect {host} (>{}s)",
             WS_CONNECT_TIMEOUT.as_secs()
         )),
     }
@@ -54,7 +56,7 @@ pub async fn connect_ws_url(
 > {
     let req = url
         .into_client_request()
-        .map_err(|e| anyhow!("ws url parse {url}: {e}"))?;
+        .map_err(|e| anyhow!("ws url parse: {e}"))?;
     connect_ws(req).await
 }
 

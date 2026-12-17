@@ -14,12 +14,12 @@ use tauri_plugin_store::StoreExt;
 use tokio::task;
 use tracing::{info, warn};
 
+use crate::audio::feedback::{self, Cue};
+use crate::commands::recording::RecordingSession;
 use crate::db::{transcription as history_repo, word_replacement as word_repo, Database};
 use crate::enhancement::prompt_detection;
 use crate::enhancement::prompts as prompt_store;
 use crate::enhancement::service as llm_service;
-use crate::mini_recorder;
-use crate::audio::feedback::{self, Cue};
 use crate::paste::paste_at_cursor;
 use crate::services::api_keys;
 use crate::text_processing::{
@@ -69,27 +69,16 @@ pub struct PipelineEvent {
 /// - `CopyOnly` : presse-papiers uniquement, pas de Ctrl+V ni d'espace
 ///   final ni de son "stop" (VoiceInk LastTranscriptionService
 ///   .retryLastTranscription -> ClipboardManager.copyToClipboard).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
-    Paste,
+    Paste(RecordingSession),
     CopyOnly,
 }
 
-/// State qui tient l'id de la ligne history en cours pour la session
-/// active (non-streaming ou streaming). Set au record start, lu a
-/// chaque etape du pipeline.
-#[derive(Default)]
-pub struct HistorySessionState(pub parking_lot::Mutex<Option<String>>);
-
-fn current_history_id(app: &AppHandle) -> Option<String> {
-    app.try_state::<HistorySessionState>()
-        .and_then(|s| s.0.lock().clone())
-}
-
-fn clear_history_id(app: &AppHandle) {
-    if let Some(s) = app.try_state::<HistorySessionState>() {
-        *s.0.lock() = None;
-    }
+/// Every pipeline task owns its row, including when a retry or the next
+/// dictation starts before this one finishes.
+struct PipelineJob {
+    history_id: Option<String>,
+    delivery: Delivery,
 }
 
 /// Lit la duree du WAV pour le stocker dans la ligne history.
@@ -101,64 +90,33 @@ fn wav_duration_secs(wav_path: &Path) -> Option<f64> {
     Some(samples / spec.sample_rate as f64)
 }
 
-pub fn insert_pending_streaming_row(app: &AppHandle, provider: &str, model: &str) {
-    let Some(db) = app.try_state::<Database>() else {
-        return;
-    };
-    let conn = db.0.lock();
-    match history_repo::insert_pending(&conn, None, None) {
+fn insert_pending_row(app: &AppHandle, wav_path: &Path) -> Option<String> {
+    let db = app.try_state::<Database>()?;
+    let name = wav_path.file_name().and_then(|s| s.to_str());
+    let duration = wav_duration_secs(wav_path);
+    let result = history_repo::insert_pending(&db.0.lock(), name, duration);
+    match result {
         Ok(id) => {
-            drop(conn);
-            if let Some(state) = app.try_state::<HistorySessionState>() {
-                *state.0.lock() = Some(id.clone());
-            }
-            // Pre-remplit transcription_model_name pour la ligne streaming
-            // (sera ecrasee par mark_transcribed au finalize).
-            let conn = db.0.lock();
-            let label = format!("{provider} / {model} (streaming)");
-            let _ = conn.execute(
-                "UPDATE transcriptions SET transcription_model_name = ?1 WHERE id = ?2",
-                rusqlite::params![label, id],
-            );
-            drop(conn);
             let _ = app.emit("history:created", &id);
+            Some(id)
         }
-        Err(e) => warn!("history insert_pending streaming: {e}"),
+        Err(e) => {
+            warn!("history insert_pending: {e}");
+            None
+        }
     }
 }
 
-fn insert_pending_row(app: &AppHandle, wav_path: Option<&Path>) {
-    let Some(db) = app.try_state::<Database>() else {
-        return;
-    };
-    let audio_name = wav_path
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        .map(String::from);
-    let duration_sec = wav_path.and_then(wav_duration_secs);
-    let conn = db.0.lock();
-    match history_repo::insert_pending(&conn, audio_name.as_deref(), duration_sec) {
-        Ok(id) => {
-            drop(conn);
-            if let Some(state) = app.try_state::<HistorySessionState>() {
-                *state.0.lock() = Some(id.clone());
-            }
-            let _ = app.emit("history:created", &id);
-        }
-        Err(e) => warn!("history insert_pending: {e}"),
-    }
-}
-
-fn mark_failed(app: &AppHandle, err: &str) {
-    let Some(id) = current_history_id(app) else {
+fn mark_failed(app: &AppHandle, job: &PipelineJob, err: &str) {
+    let Some(id) = &job.history_id else {
         return;
     };
     if let Some(db) = app.try_state::<Database>() {
-        if let Err(e) = history_repo::mark_failed(&db.0.lock(), &id, err) {
+        if let Err(e) = history_repo::mark_failed(&db.0.lock(), id, err) {
             warn!("history mark_failed: {e}");
         }
     }
-    let _ = app.emit("history:updated", &id);
+    let _ = app.emit("history:updated", id);
 }
 
 pub fn get_selected_model(app: &AppHandle) -> Option<String> {
@@ -173,7 +131,10 @@ pub fn set_selected_model(app: &AppHandle, id: Option<&str>) -> Result<()> {
         .store(STORE_FILE)
         .map_err(|e| anyhow!("store open: {e}"))?;
     match id {
-        Some(id) => store.set(SELECTED_MODEL_KEY, serde_json::Value::String(id.to_string())),
+        Some(id) => store.set(
+            SELECTED_MODEL_KEY,
+            serde_json::Value::String(id.to_string()),
+        ),
         None => {
             store.delete(SELECTED_MODEL_KEY);
         }
@@ -246,14 +207,14 @@ pub fn supports_streaming(provider_id: &str, model_id: &str) -> bool {
 /// Renvoie Some((provider, model)) si oui, None sinon.
 pub fn active_streaming_target(app: &AppHandle) -> Option<(String, String)> {
     let store = app.store(STORE_FILE).ok()?;
-    let kind = store.get("transcription_source_kind")?.as_str()?.to_string();
+    let kind = store
+        .get("transcription_source_kind")?
+        .as_str()?
+        .to_string();
     if kind != "cloud" {
         return None;
     }
-    let provider = store
-        .get("selected_cloud_provider")?
-        .as_str()?
-        .to_string();
+    let provider = store.get("selected_cloud_provider")?.as_str()?.to_string();
     let model = store.get("selected_cloud_model")?.as_str()?.to_string();
     if supports_streaming(&provider, &model) {
         Some((provider, model))
@@ -263,7 +224,7 @@ pub fn active_streaming_target(app: &AppHandle) -> Option<(String, String)> {
 }
 
 /// Lance une session streaming cloud via le registry et retourne le handle.
-pub async fn start_streaming_session(
+pub fn start_streaming_session(
     app: AppHandle,
     provider: String,
     model: String,
@@ -274,8 +235,8 @@ pub async fn start_streaming_session(
         .0
         .clone();
 
-    let key = api_keys::get_api_key(&provider)?
-        .ok_or_else(|| anyhow!("PARLA_ERR:apiKey:{provider}"))?;
+    let key =
+        api_keys::get_api_key(&provider)?.ok_or_else(|| anyhow!("PARLA_ERR:apiKey:{provider}"))?;
 
     // Injection du dictionnaire enabled comme en batch.
     let mut custom_vocab = Vec::new();
@@ -299,47 +260,63 @@ pub async fn start_streaming_session(
     };
 
     crate::transcription::cloud::streaming::start_streaming(app, registry, provider, key, config)
-        .await
 }
 
-/// Finalise une session streaming et applique le post-traitement + paste.
-pub async fn finalize_streaming_session(
-    app: AppHandle,
+async fn finalize_streaming_session(
+    app: &AppHandle,
     handle: StreamingHandle,
+    job: &PipelineJob,
 ) -> Result<()> {
     let start = std::time::Instant::now();
     let text = handle.finalize().await?;
     let duration_ms = start.elapsed().as_millis() as u64;
     info!(chars = text.len(), duration_ms, "Streaming cloud finalise");
     mark_transcribed_in_history(
-        &app,
+        app,
+        job,
         &text,
         duration_ms,
         "streaming",
-        get_language(&app).as_deref(),
+        get_language(app).as_deref(),
     );
-    let result = finalize_text(&app, text, duration_ms, Delivery::Paste).await;
-    // Fin de la session Power Mode (idem branche batch).
-    crate::power_mode::session::end_session(&app);
-    let _ = app.emit("power_mode:active", serde_json::Value::Null);
-    crate::tray::refresh(&app);
-    clear_history_id(&app);
-    result
+    finalize_text(app, text, duration_ms, job).await
 }
 
-/// Declenche le pipeline complet apres la fin d'un enregistrement : transcribe
-/// puis paste. Emet des evenements pipeline:state vers le frontend.
-pub fn run_after_recording(app: AppHandle, wav_path: PathBuf) {
-    insert_pending_row(&app, Some(&wav_path));
-    let app_bg = app.clone();
-    // tauri::async_runtime::spawn fonctionne depuis n'importe quel thread
-    // (le hotkey-dispatch est un std::thread sans runtime Tokio attache).
+pub fn run_after_recording(
+    app: AppHandle,
+    wav_path: PathBuf,
+    stream: Option<StreamingHandle>,
+    session: RecordingSession,
+) {
+    spawn_pipeline(app, wav_path, stream, Delivery::Paste(session));
+}
+
+/// Retry copies the result without sending Ctrl+V or closing the recorder.
+pub fn run_retry(app: AppHandle, wav_path: PathBuf) {
+    spawn_pipeline(app, wav_path, None, Delivery::CopyOnly);
+}
+
+fn spawn_pipeline(
+    app: AppHandle,
+    wav_path: PathBuf,
+    stream: Option<StreamingHandle>,
+    delivery: Delivery,
+) {
+    // All paths have a finalized WAV now. Cancelled or failed starts never
+    // create a pending row, and streaming files follow normal retention.
+    let job = PipelineJob {
+        history_id: insert_pending_row(&app, &wav_path),
+        delivery,
+    };
     tauri::async_runtime::spawn(async move {
-        let result = run_pipeline(app_bg.clone(), wav_path, Delivery::Paste).await;
+        let result = match stream {
+            Some(handle) => finalize_streaming_session(&app, handle, &job).await,
+            None => run_pipeline(app.clone(), wav_path, &job).await,
+        };
         if let Err(e) = result {
             warn!("Pipeline echec: {e}");
-            mark_failed(&app_bg, &e.to_string());
-            let _ = app_bg.emit(
+            mark_failed(&app, &job, &e.to_string());
+            let _ = app.emit(
                 "pipeline:state",
                 PipelineEvent {
                     state: PipelineState::Failed,
@@ -348,61 +325,20 @@ pub fn run_after_recording(app: AppHandle, wav_path: PathBuf) {
                     duration_ms: None,
                 },
             );
+            if matches!(job.delivery, Delivery::CopyOnly) {
+                let _ = app.emit("tray:notice", format!("Retry failed: {e}"));
+            }
+        } else if matches!(job.delivery, Delivery::CopyOnly) {
+            let _ = app.emit("tray:notice", "Retry done, copied to clipboard");
         }
-        // Libere les modeles d'inference maintenant que le pipeline est
-        // termine, succes ou echec. Evite de garder en permanence whisper
-        // (~150 Mo a 3 Go), parakeet (~600 Mo), VAD (~20 Mo) et le runtime
-        // llama.cpp (taille du GGUF selectionne). Reference VoiceInk
-        // VoiceInkEngine.cleanupResources -> WhisperModelManager
-        // .releaseResources -> whisper_free. La prochaine dictee
-        // rechargera a la volee.
-        unload_inference_models(&app_bg);
-        // VoiceInk dismiss la fenetre immediatement apres le paste done
-        // (RecorderUIManager.dismissMiniRecorder, pas de delay visuel).
-        // On garde 200 ms de buffer pour absorber les derniers events.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        mini_recorder::close(&app_bg);
-        // Fin de la session Power Mode : restauration de la baseline
-        // si auto_restore est active (reference VoiceInk
-        // PowerModeSessionManager.endSession).
-        crate::power_mode::session::end_session(&app_bg);
-        let _ = app_bg.emit("power_mode:active", serde_json::Value::Null);
-        crate::tray::refresh(&app_bg);
-        clear_history_id(&app_bg);
-    });
-}
 
-/// Retranscrit un fichier audio existant (dernier enregistrement) avec la
-/// source courante, enhancement compris, et copie le resultat dans le
-/// presse-papiers. Cree une nouvelle entree d'historique, comme VoiceInk
-/// AudioTranscriptionService.retranscribeAudio. Pas de mini-recorder, pas
-/// de session Power Mode : c'est une action utilitaire hors dictee.
-pub fn run_retry(app: AppHandle, wav_path: PathBuf) {
-    insert_pending_row(&app, Some(&wav_path));
-    let app_bg = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let result = run_pipeline(app_bg.clone(), wav_path, Delivery::CopyOnly).await;
-        match result {
-            Ok(()) => {
-                let _ = app_bg.emit("tray:notice", "Retry done, copied to clipboard");
-            }
-            Err(e) => {
-                warn!("Retry pipeline echec: {e}");
-                mark_failed(&app_bg, &e.to_string());
-                let _ = app_bg.emit("tray:notice", format!("Retry failed: {e}"));
-                let _ = app_bg.emit(
-                    "pipeline:state",
-                    PipelineEvent {
-                        state: PipelineState::Failed,
-                        message: Some(e.to_string()),
-                        text: None,
-                        duration_ms: None,
-                    },
-                );
-            }
+        crate::history::cleanup::after_transcription(&app);
+        unload_inference_models(&app);
+        if matches!(job.delivery, Delivery::Paste(_)) {
+            // Let the overlay receive the final events before closing.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            super::engine::dismiss(&app);
         }
-        unload_inference_models(&app_bg);
-        clear_history_id(&app_bg);
     });
 }
 
@@ -511,7 +447,7 @@ async fn transcribe_cloud(
     Ok((text, start.elapsed().as_millis() as u64))
 }
 
-async fn run_pipeline(app: AppHandle, wav_path: PathBuf, delivery: Delivery) -> Result<()> {
+async fn run_pipeline(app: AppHandle, wav_path: PathBuf, job: &PipelineJob) -> Result<()> {
     let source = resolve_source(&app);
     let language = get_language(&app);
     let params = WhisperParams {
@@ -539,23 +475,21 @@ async fn run_pipeline(app: AppHandle, wav_path: PathBuf, delivery: Delivery) -> 
         if provider.is_empty() || model.is_empty() {
             anyhow::bail!("PARLA_ERR:cloudUnconfigured");
         }
-        let (text, duration_ms) = transcribe_cloud(
-            &app,
-            &wav_path,
-            provider,
-            model,
-            language.clone(),
-        )
-        .await?;
-        info!(chars = text.len(), duration_ms, provider, model, "Transcription cloud terminee");
+        let (text, duration_ms) =
+            transcribe_cloud(&app, &wav_path, provider, model, language.clone()).await?;
+        info!(
+            chars = text.len(),
+            duration_ms, provider, model, "Transcription cloud terminee"
+        );
         mark_transcribed_in_history(
             &app,
+            job,
             &text,
             duration_ms,
             &format!("{provider} / {model}"),
             language.as_deref(),
         );
-        return finalize_text(&app, text, duration_ms, delivery).await;
+        return finalize_text(&app, text, duration_ms, job).await;
     }
 
     // Branche Parakeet (local via parakeet-rs).
@@ -593,12 +527,13 @@ async fn run_pipeline(app: AppHandle, wav_path: PathBuf, delivery: Delivery) -> 
         );
         mark_transcribed_in_history(
             &app,
+            job,
             &text,
             duration_ms,
             &format!("parakeet / {model_id}"),
             language.as_deref(),
         );
-        return finalize_text(&app, text, duration_ms, delivery).await;
+        return finalize_text(&app, text, duration_ms, job).await;
     }
 
     // Branche locale Whisper (comme avant).
@@ -666,25 +601,30 @@ async fn run_pipeline(app: AppHandle, wav_path: PathBuf, delivery: Delivery) -> 
     .map_err(|e| anyhow!("task join: {e}"))??;
 
     let duration_ms = start.elapsed().as_millis() as u64;
-    info!(chars = text.len(), duration_ms, "Transcription locale terminee");
+    info!(
+        chars = text.len(),
+        duration_ms, "Transcription locale terminee"
+    );
     mark_transcribed_in_history(
         &app,
+        job,
         &text,
         duration_ms,
         &format!("local / {model_id}"),
         language.as_deref(),
     );
-    finalize_text(&app, text, duration_ms, delivery).await
+    finalize_text(&app, text, duration_ms, job).await
 }
 
 fn mark_transcribed_in_history(
     app: &AppHandle,
+    job: &PipelineJob,
     text: &str,
     duration_ms: u64,
     model_label: &str,
     language: Option<&str>,
 ) {
-    let Some(id) = current_history_id(app) else {
+    let Some(id) = &job.history_id else {
         return;
     };
     let Some(db) = app.try_state::<Database>() else {
@@ -699,18 +639,14 @@ fn mark_transcribed_in_history(
         power_mode_name: session.as_ref().map(|s| s.config_name.as_str()),
         power_mode_emoji: session.as_ref().map(|s| s.emoji.as_str()),
     };
-    if let Err(e) = history_repo::mark_transcribed(&db.0.lock(), &id, &fields) {
+    if let Err(e) = history_repo::mark_transcribed(&db.0.lock(), id, &fields) {
         warn!("history mark_transcribed: {e}");
     }
-    let _ = app.emit("history:updated", &id);
+    let _ = app.emit("history:updated", id);
 }
 
-fn mark_enhanced_in_history(
-    app: &AppHandle,
-    enhanced: &str,
-    enhance_ms: u64,
-) {
-    let Some(id) = current_history_id(app) else {
+fn mark_enhanced_in_history(app: &AppHandle, job: &PipelineJob, enhanced: &str, enhance_ms: u64) {
+    let Some(id) = &job.history_id else {
         return;
     };
     let Some(db) = app.try_state::<Database>() else {
@@ -734,10 +670,10 @@ fn mark_enhanced_in_history(
         ai_request_system_message: None,
         ai_request_user_message: None,
     };
-    if let Err(e) = history_repo::mark_enhanced(&db.0.lock(), &id, &fields) {
+    if let Err(e) = history_repo::mark_enhanced(&db.0.lock(), id, &fields) {
         warn!("history mark_enhanced: {e}");
     }
-    let _ = app.emit("history:updated", &id);
+    let _ = app.emit("history:updated", id);
 }
 
 /// Post-traitement + paste commun aux branches locale et cloud.
@@ -747,7 +683,7 @@ async fn finalize_text(
     app: &AppHandle,
     text: String,
     duration_ms: u64,
-    delivery: Delivery,
+    job: &PipelineJob,
 ) -> Result<()> {
     let fillers = if filler_words::is_enabled(app) {
         filler_words::current_list(app)
@@ -833,7 +769,7 @@ async fn finalize_text(
         match llm_service::enhance_with_override(app.clone(), text.clone(), prompt_override).await {
             Ok(Some((enhanced, enhance_ms))) => {
                 if !enhanced.trim().is_empty() {
-                    mark_enhanced_in_history(app, &enhanced, enhance_ms);
+                    mark_enhanced_in_history(app, job, &enhanced, enhance_ms);
                     text = enhanced;
                 }
             }
@@ -852,13 +788,7 @@ async fn finalize_text(
         },
     );
 
-    if delivery == Delivery::CopyOnly {
-        // Retry : presse-papiers uniquement, texte brut sans espace final.
-        let copy_text = text.clone();
-        task::spawn_blocking(move || crate::paste::copy_to_clipboard(&copy_text))
-            .await
-            .map_err(|e| anyhow!("task join: {e}"))??;
-    } else {
+    if let Delivery::Paste(session) = &job.delivery {
         let append_space = get_append_trailing_space(app);
         let restore = get_restore_clipboard(app);
         let final_text = if append_space {
@@ -867,8 +797,8 @@ async fn finalize_text(
             text.clone()
         };
 
-        let final_text_clone = final_text.clone();
-        task::spawn_blocking(move || paste_at_cursor(&final_text_clone, restore, None))
+        let target = session.target;
+        task::spawn_blocking(move || paste_at_cursor(target, &final_text, restore, None))
             .await
             .map_err(|e| anyhow!("task join: {e}"))??;
 
@@ -877,6 +807,12 @@ async fn finalize_text(
         // Only reached for non-empty transcriptions (empty text returns earlier),
         // so the cue doubles as a "text inserted" confirmation.
         feedback::play(app, Cue::Stop);
+    } else {
+        // Retry : presse-papiers uniquement, texte brut sans espace final.
+        let copy_text = text.clone();
+        task::spawn_blocking(move || crate::paste::copy_to_clipboard(&copy_text))
+            .await
+            .map_err(|e| anyhow!("task join: {e}"))??;
     }
 
     let _ = app.emit(

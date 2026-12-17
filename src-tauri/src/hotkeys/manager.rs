@@ -31,18 +31,13 @@ const ACTION_COOLDOWN: Duration = Duration::from_millis(500);
 /// Fenetre pour double-tap Escape (VoiceInk `escapeDoublePressThreshold`).
 const ESC_DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(1500);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HotkeyMode {
     Toggle,
     PushToTalk,
+    #[default]
     Hybrid,
-}
-
-impl Default for HotkeyMode {
-    fn default() -> Self {
-        HotkeyMode::Hybrid
-    }
 }
 
 /// Action derivee par le manager et consommee par le reste de l'app.
@@ -63,13 +58,31 @@ pub enum HotkeyAction {
     Utility(UtilityAction),
 }
 
+#[derive(Default, Clone, Copy)]
+enum Recording {
+    #[default]
+    Idle,
+    Held {
+        slot: HotkeySlot,
+        mode: HotkeyMode,
+        since: Instant,
+    },
+    HandsFree,
+}
+
 #[derive(Default)]
 struct State {
-    is_recording: bool,
-    is_hands_free: bool,
-    key_down_since: Option<Instant>,
+    recording: Recording,
     last_action_at: Option<Instant>,
     esc_first_press_at: Option<Instant>,
+}
+
+impl State {
+    fn finish(&mut self, timestamp: Instant) {
+        self.recording = Recording::Idle;
+        self.esc_first_press_at = None;
+        self.last_action_at = Some(timestamp);
+    }
 }
 
 pub struct HotkeyManager {
@@ -118,15 +131,11 @@ impl HotkeyManager {
         }
     }
 
-    /// Notifie le manager que l'enregistrement a reellement demarre ou s'est arrete.
-    pub fn mark_recording_state(&self, recording: bool) {
+    /// External stop or failed start. Keep the existing debounce window.
+    pub fn mark_stopped(&self) {
         let mut state = self.state.lock();
-        state.is_recording = recording;
-        if !recording {
-            state.is_hands_free = false;
-            state.key_down_since = None;
-            state.esc_first_press_at = None;
-        }
+        state.recording = Recording::Idle;
+        state.esc_first_press_at = None;
     }
 
     /// Un enregistrement a ete demarre hors hotkey (menu tray, UI). Il est
@@ -134,15 +143,14 @@ impl HotkeyManager {
     /// principal doit l'arreter, comme apres un tap court en mode hybride.
     pub fn mark_started_externally(&self) {
         let mut state = self.state.lock();
-        state.is_recording = true;
-        state.is_hands_free = true;
-        state.key_down_since = None;
+        state.recording = Recording::HandsFree;
+        state.esc_first_press_at = None;
     }
 
     /// Vrai si le manager considere un enregistrement en cours.
     #[cfg(test)]
     pub fn is_recording(&self) -> bool {
-        self.state.lock().is_recording
+        !matches!(self.state.lock().recording, Recording::Idle)
     }
 
     /// Transforme un evenement hook en action metier. None si rien a faire.
@@ -154,9 +162,7 @@ impl HotkeyManager {
             // Selection Power Mode : pass-through direct, sans passer par la
             // machine a etats toggle/PTT/hybrid ni le cooldown (le gating est
             // fait en amont par le hook via POWER_SHORTCUT_COUNT).
-            HotkeyEvent::SelectPowerMode { index } => {
-                Some(HotkeyAction::SelectPowerMode(index))
-            }
+            HotkeyEvent::SelectPowerMode { index } => Some(HotkeyAction::SelectPowerMode(index)),
             // Raccourcis utilitaires : pass-through, independants de l'etat
             // d'enregistrement (VoiceInk handleGlobalShortcut au keyUp).
             HotkeyEvent::Utility { action } => Some(HotkeyAction::Utility(action)),
@@ -183,85 +189,57 @@ impl HotkeyManager {
             }
         }
 
-        state.key_down_since = Some(timestamp);
-
         let mode = self.mode_for(slot);
-        match mode {
-            HotkeyMode::PushToTalk => {
-                if !state.is_recording {
-                    state.is_recording = true;
-                    state.last_action_at = Some(timestamp);
-                    info!("PTT: start");
-                    Some(HotkeyAction::StartRecording)
-                } else {
-                    None
-                }
+        let held = Recording::Held {
+            slot,
+            mode,
+            since: timestamp,
+        };
+        match state.recording {
+            Recording::Idle => {
+                state.recording = held;
+                state.last_action_at = Some(timestamp);
+                Some(HotkeyAction::StartRecording)
             }
-            HotkeyMode::Toggle | HotkeyMode::Hybrid => {
-                // VoiceInk handleKeyDown : si hands-free actif, un press coupe la session.
-                if state.is_hands_free && state.is_recording {
-                    state.is_recording = false;
-                    state.is_hands_free = false;
-                    state.last_action_at = Some(timestamp);
-                    info!("Toggle: stop (exit hands-free)");
-                    Some(HotkeyAction::StopRecording)
-                } else if !state.is_recording {
-                    state.is_recording = true;
-                    state.last_action_at = Some(timestamp);
-                    info!("Toggle/Hybrid: start");
-                    Some(HotkeyAction::StartRecording)
-                } else {
-                    None
-                }
+            // Only the original shortcut can release an active hold.
+            Recording::Held { .. } => None,
+            Recording::HandsFree if mode == HotkeyMode::PushToTalk => {
+                state.recording = held;
+                None
+            }
+            Recording::HandsFree => {
+                state.finish(timestamp);
+                Some(HotkeyAction::StopRecording)
             }
         }
     }
 
     fn on_released(&self, slot: HotkeySlot, timestamp: Instant) -> Option<HotkeyAction> {
         let mut state = self.state.lock();
-        let pressed_at = state.key_down_since.take();
-        let press_duration = pressed_at
-            .map(|t| timestamp.duration_since(t))
-            .unwrap_or_default();
+        let Recording::Held {
+            slot: owner,
+            mode,
+            since,
+        } = state.recording
+        else {
+            return None;
+        };
+        if owner != slot {
+            return None;
+        }
 
-        let mode = self.mode_for(slot);
         match mode {
             HotkeyMode::Toggle => {
-                // VoiceInk handleKeyUp : release en Toggle arme le hands-free
-                // pour que la prochaine press coupe la session. Sans ca, un
-                // "toggle" pur ne pourrait jamais s'eteindre via press.
-                if state.is_recording {
-                    state.is_hands_free = true;
-                }
+                state.recording = Recording::HandsFree;
                 None
             }
-            HotkeyMode::PushToTalk => {
-                if state.is_recording {
-                    state.is_recording = false;
-                    state.last_action_at = Some(timestamp);
-                    info!("PTT: stop");
-                    Some(HotkeyAction::StopRecording)
-                } else {
-                    None
-                }
+            HotkeyMode::Hybrid if timestamp.duration_since(since) < HYBRID_PRESS_THRESHOLD => {
+                state.recording = Recording::HandsFree;
+                Some(HotkeyAction::EnterHandsFree)
             }
-            HotkeyMode::Hybrid => {
-                // VoiceInk handleKeyUp : hold long = PTT, tap court = hands-free.
-                if press_duration >= HYBRID_PRESS_THRESHOLD && state.is_recording {
-                    state.is_recording = false;
-                    state.last_action_at = Some(timestamp);
-                    info!(duration_ms = press_duration.as_millis() as u64, "Hybrid: stop (PTT)");
-                    Some(HotkeyAction::StopRecording)
-                } else if state.is_recording {
-                    state.is_hands_free = true;
-                    info!(
-                        duration_ms = press_duration.as_millis() as u64,
-                        "Hybrid: hands-free activated"
-                    );
-                    Some(HotkeyAction::EnterHandsFree)
-                } else {
-                    None
-                }
+            HotkeyMode::PushToTalk | HotkeyMode::Hybrid => {
+                state.finish(timestamp);
+                Some(HotkeyAction::StopRecording)
             }
         }
     }
@@ -272,15 +250,12 @@ impl HotkeyManager {
             return None;
         }
         let mut state = self.state.lock();
-        if !state.is_recording {
+        if matches!(state.recording, Recording::Idle) {
             return None;
         }
         match state.esc_first_press_at {
             Some(first) if timestamp.duration_since(first) <= ESC_DOUBLE_TAP_WINDOW => {
-                state.esc_first_press_at = None;
-                state.is_recording = false;
-                state.is_hands_free = false;
-                state.last_action_at = Some(timestamp);
+                state.finish(timestamp);
                 info!("Double ESC: cancel recording");
                 Some(HotkeyAction::CancelRecording)
             }
@@ -294,13 +269,10 @@ impl HotkeyManager {
 
     fn on_cancel_requested(&self, timestamp: Instant) -> Option<HotkeyAction> {
         let mut state = self.state.lock();
-        if !state.is_recording {
+        if matches!(state.recording, Recording::Idle) {
             return None;
         }
-        state.esc_first_press_at = None;
-        state.is_recording = false;
-        state.is_hands_free = false;
-        state.last_action_at = Some(timestamp);
+        state.finish(timestamp);
         info!("Custom cancel shortcut: cancel recording");
         Some(HotkeyAction::CancelRecording)
     }
@@ -329,10 +301,16 @@ mod tests {
     const SLOT: HotkeySlot = HotkeySlot::Primary;
 
     fn pressed(t: Instant) -> HotkeyEvent {
-        HotkeyEvent::Pressed { slot: SLOT, timestamp: t }
+        HotkeyEvent::Pressed {
+            slot: SLOT,
+            timestamp: t,
+        }
     }
     fn released(t: Instant) -> HotkeyEvent {
-        HotkeyEvent::Released { slot: SLOT, timestamp: t }
+        HotkeyEvent::Released {
+            slot: SLOT,
+            timestamp: t,
+        }
     }
     fn esc(t: Instant) -> HotkeyEvent {
         HotkeyEvent::EscapePressed { timestamp: t }
@@ -342,8 +320,14 @@ mod tests {
     fn toggle_press_starts_then_stops() {
         let m = HotkeyManager::with_modes(HotkeyMode::Toggle, HotkeyMode::Toggle);
         let t0 = Instant::now();
-        assert_eq!(m.handle_event(pressed(t0)), Some(HotkeyAction::StartRecording));
-        assert_eq!(m.handle_event(released(t0 + Duration::from_millis(100))), None);
+        assert_eq!(
+            m.handle_event(pressed(t0)),
+            Some(HotkeyAction::StartRecording)
+        );
+        assert_eq!(
+            m.handle_event(released(t0 + Duration::from_millis(100))),
+            None
+        );
         // Cooldown : second press doit etre ignore pendant 500ms.
         assert_eq!(
             m.handle_event(pressed(t0 + Duration::from_millis(300))),
@@ -370,7 +354,10 @@ mod tests {
     fn ptt_press_starts_release_stops() {
         let m = HotkeyManager::with_modes(HotkeyMode::PushToTalk, HotkeyMode::PushToTalk);
         let t0 = Instant::now();
-        assert_eq!(m.handle_event(pressed(t0)), Some(HotkeyAction::StartRecording));
+        assert_eq!(
+            m.handle_event(pressed(t0)),
+            Some(HotkeyAction::StartRecording)
+        );
         assert_eq!(
             m.handle_event(released(t0 + Duration::from_millis(200))),
             Some(HotkeyAction::StopRecording)
@@ -384,29 +371,21 @@ mod tests {
         m.handle_event(pressed(t0));
         // Hold >= 500ms : comportement PTT, release = stop.
         assert_eq!(
-            m.handle_event(released(t0 + Duration::from_millis(600))),
+            m.handle_event(released(t0 + Duration::from_millis(500))),
             Some(HotkeyAction::StopRecording)
         );
     }
 
     #[test]
-    fn hybrid_short_press_enters_hands_free() {
+    fn hybrid_short_press_enters_hands_free_until_next_press() {
         let m = HotkeyManager::with_modes(HotkeyMode::Hybrid, HotkeyMode::Hybrid);
         let t0 = Instant::now();
         m.handle_event(pressed(t0));
         // Tap court (<500ms) : active hands-free au release.
         assert_eq!(
-            m.handle_event(released(t0 + Duration::from_millis(100))),
+            m.handle_event(released(t0 + Duration::from_millis(499))),
             Some(HotkeyAction::EnterHandsFree)
         );
-    }
-
-    #[test]
-    fn hybrid_hands_free_next_press_stops() {
-        let m = HotkeyManager::with_modes(HotkeyMode::Hybrid, HotkeyMode::Hybrid);
-        let t0 = Instant::now();
-        m.handle_event(pressed(t0));
-        m.handle_event(released(t0 + Duration::from_millis(100)));
         // Un nouveau press (apres cooldown) doit terminer la session hands-free.
         assert_eq!(
             m.handle_event(pressed(t0 + Duration::from_millis(700))),
@@ -422,7 +401,10 @@ mod tests {
         let t0 = Instant::now();
         // Press secondary -> PTT start
         assert_eq!(
-            m.handle_event(HotkeyEvent::Pressed { slot: HotkeySlot::Secondary, timestamp: t0 }),
+            m.handle_event(HotkeyEvent::Pressed {
+                slot: HotkeySlot::Secondary,
+                timestamp: t0
+            }),
             Some(HotkeyAction::StartRecording)
         );
         // Release secondary apres 100ms -> PTT stop
@@ -433,6 +415,45 @@ mod tests {
             }),
             Some(HotkeyAction::StopRecording)
         );
+    }
+
+    #[test]
+    fn ignored_secondary_release_cannot_stop_a_hybrid_hold() {
+        let m = HotkeyManager::with_modes(HotkeyMode::Hybrid, HotkeyMode::PushToTalk);
+        let t = Instant::now();
+        m.handle_event(pressed(t));
+        let slot = HotkeySlot::Secondary;
+        for ms in [100, 550] {
+            let timestamp = t + Duration::from_millis(ms);
+            assert_eq!(
+                m.handle_event(HotkeyEvent::Pressed { slot, timestamp }),
+                None
+            );
+            assert_eq!(
+                m.handle_event(HotkeyEvent::Released { slot, timestamp }),
+                None
+            );
+        }
+        assert_eq!(
+            m.handle_event(released(t + Duration::from_millis(600))),
+            Some(HotkeyAction::StopRecording)
+        );
+    }
+
+    #[test]
+    fn release_uses_the_mode_at_key_down_and_cannot_end_a_later_session() {
+        let m = HotkeyManager::with_modes(HotkeyMode::PushToTalk, HotkeyMode::Toggle);
+        let t = Instant::now();
+        m.handle_event(pressed(t));
+        m.update_modes(HotkeyMode::Toggle, HotkeyMode::Toggle);
+        assert_eq!(
+            m.handle_event(released(t + Duration::from_millis(100))),
+            Some(HotkeyAction::StopRecording)
+        );
+        m.mark_started_externally();
+        m.update_modes(HotkeyMode::PushToTalk, HotkeyMode::Toggle);
+        assert_eq!(m.handle_event(released(t + Duration::from_secs(1))), None);
+        assert!(m.is_recording());
     }
 
     #[test]
@@ -544,19 +565,24 @@ mod tests {
         m.mark_started_externally();
         assert!(m.is_recording());
         let t0 = Instant::now();
-        assert_eq!(m.handle_event(pressed(t0)), Some(HotkeyAction::StopRecording));
+        assert_eq!(
+            m.handle_event(pressed(t0)),
+            Some(HotkeyAction::StopRecording)
+        );
     }
 
     #[test]
-    fn mark_recording_state_resets_hands_free() {
+    fn external_stop_resets_hands_free() {
         let m = HotkeyManager::with_modes(HotkeyMode::Hybrid, HotkeyMode::Hybrid);
         let t0 = Instant::now();
         m.handle_event(pressed(t0));
         m.handle_event(released(t0 + Duration::from_millis(100)));
         // Hands-free etait actif. Simule un stop externe.
-        m.mark_recording_state(false);
-        // Un press immediat ne doit rien produire car state cleared et cooldown inactif.
-        // En realite le cooldown reste actif mais le state est reset.
+        m.mark_stopped();
+        assert_eq!(
+            m.handle_event(pressed(t0 + Duration::from_millis(200))),
+            None
+        );
         assert_eq!(
             m.handle_event(pressed(t0 + Duration::from_millis(700))),
             Some(HotkeyAction::StartRecording),

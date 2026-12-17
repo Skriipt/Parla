@@ -14,7 +14,7 @@
 //   et autres formats quand l'utilisateur avait copie autre chose avant la
 //   dictee.
 
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -31,29 +31,27 @@ const CLIPBOARD_TO_PASTE_DELAY: Duration = Duration::from_millis(50);
 /// Delai minimum avant restore du clipboard (VoiceInk L39 : max(setting, 0.25)).
 const MIN_RESTORE_DELAY: Duration = Duration::from_millis(250);
 
+/// Identify only our own simulated keystrokes to the global keyboard hook.
+#[cfg(windows)]
+pub(crate) const PASTE_INPUT_TAG: usize = 0x5041_524C;
+
 /// HWND de la fenetre cible (l'app sous le curseur) sauvegarde au moment
 /// du start de l'enregistrement. Restaure juste avant le SendInput Ctrl+V
 /// pour que ce soit l'app cible qui recoit le coup, pas la mini-recorder
 /// Parla.
-#[cfg(windows)]
-static SAVED_FOREGROUND: OnceLock<StdMutex<isize>> = OnceLock::new();
+#[derive(Clone, Copy, Default)]
+pub struct PasteTarget(isize);
 
 #[cfg(windows)]
-pub fn remember_foreground() {
+pub fn remember_foreground() -> PasteTarget {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    let hwnd = unsafe { GetForegroundWindow() };
-    let raw = hwnd.0 as isize;
-    if raw == 0 {
-        return;
-    }
-    let cell = SAVED_FOREGROUND.get_or_init(|| StdMutex::new(0));
-    if let Ok(mut g) = cell.lock() {
-        *g = raw;
-    }
+    PasteTarget(unsafe { GetForegroundWindow() }.0 as isize)
 }
 
 #[cfg(not(windows))]
-pub fn remember_foreground() {}
+pub fn remember_foreground() -> PasteTarget {
+    PasteTarget::default()
+}
 
 fn clipboard() -> &'static Mutex<Clipboard> {
     static CLIP: OnceLock<Mutex<Clipboard>> = OnceLock::new();
@@ -80,14 +78,25 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
 /// les images, fichiers, html, rtf, etc. que l'utilisateur aurait eu dans
 /// son clipboard avant la dictee. Sur les autres plateformes, fallback texte
 /// uniquement via arboard.
-pub fn paste_at_cursor(text: &str, restore: bool, restore_delay: Option<Duration>) -> Result<()> {
+pub fn paste_at_cursor(
+    target: PasteTarget,
+    text: &str,
+    restore: bool,
+    restore_delay: Option<Duration>,
+) -> Result<()> {
+    // Keep Parla's copy and paste operations from interleaving between
+    // backup, Ctrl+V and restore, even when a utility shortcut fires.
+    let mut clipboard = clipboard().lock();
     #[cfg(windows)]
     let backup = if restore {
         match clipboard_backup::backup_all() {
             Ok(b) => Some(b),
             Err(e) => {
                 warn!("clipboard backup: {e}, fallback texte uniquement");
-                clipboard().lock().get_text().ok().map(clipboard_backup::Backup::text_only)
+                clipboard
+                    .get_text()
+                    .ok()
+                    .map(clipboard_backup::Backup::text_only)
             }
         }
     } else {
@@ -96,13 +105,12 @@ pub fn paste_at_cursor(text: &str, restore: bool, restore_delay: Option<Duration
 
     #[cfg(not(windows))]
     let backup = if restore {
-        clipboard().lock().get_text().ok()
+        clipboard.get_text().ok()
     } else {
         None
     };
 
-    clipboard()
-        .lock()
+    clipboard
         .set_text(text.to_string())
         .map_err(|e| anyhow!("set clipboard: {e}"))?;
 
@@ -112,16 +120,18 @@ pub fn paste_at_cursor(text: &str, restore: bool, restore_delay: Option<Duration
     // Re-donne le focus a l'app cible que l'utilisateur etait en train
     // d'utiliser quand il a declenche le hotkey. Sinon Ctrl+V part dans
     // la fenetre Parla mini-recorder.
-    #[cfg(windows)]
-    restore_foreground();
-
     // Le presse-papiers est restaure meme si le Ctrl+V echoue (VoiceInk
     // CursorPaster, commit 8ce493d) : l'utilisateur ne doit jamais perdre
     // ce qu'il avait copie a cause d'un collage rate.
+    #[cfg(windows)]
+    let paste_result = restore_foreground(target).and_then(|()| send_ctrl_v());
+    #[cfg(not(windows))]
     let paste_result = send_ctrl_v();
 
     if let Some(prev) = backup {
-        let delay = restore_delay.unwrap_or(MIN_RESTORE_DELAY).max(MIN_RESTORE_DELAY);
+        let delay = restore_delay
+            .unwrap_or(MIN_RESTORE_DELAY)
+            .max(MIN_RESTORE_DELAY);
         sleep(delay);
         #[cfg(windows)]
         {
@@ -131,7 +141,7 @@ pub fn paste_at_cursor(text: &str, restore: bool, restore_delay: Option<Duration
         }
         #[cfg(not(windows))]
         {
-            if let Err(e) = clipboard().lock().set_text(prev) {
+            if let Err(e) = clipboard.set_text(prev) {
                 warn!("restore clipboard: {e}");
             }
         }
@@ -163,7 +173,7 @@ fn send_ctrl_v() -> Result<()> {
                     wScan: scan,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: PASTE_INPUT_TAG,
                 },
             },
         }
@@ -178,10 +188,7 @@ fn send_ctrl_v() -> Result<()> {
 
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
-        return Err(anyhow!(
-            "SendInput a envoye {sent}/{} events",
-            inputs.len()
-        ));
+        return Err(anyhow!("SendInput a envoye {sent}/{} events", inputs.len()));
     }
     debug!("Ctrl+V envoye via SendInput (scancode)");
     Ok(())
@@ -193,23 +200,24 @@ fn send_ctrl_v() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn restore_foreground() {
+fn restore_foreground(target: PasteTarget) -> Result<()> {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
-    let Some(cell) = SAVED_FOREGROUND.get() else {
-        return;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsWindow, SetForegroundWindow,
     };
-    let Ok(g) = cell.lock() else {
-        return;
-    };
-    if *g == 0 {
-        return;
-    }
-    let hwnd = HWND(*g as *mut _);
+    let hwnd = HWND(target.0 as *mut _);
     unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return;
+        if target.0 == 0 || !IsWindow(Some(hwnd)).as_bool() {
+            return Err(anyhow!("Paste target unavailable"));
         }
-        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        // Windows can deny the focus change. Do not send Ctrl+V to
+        // whichever window happens to be foreground in that case.
+        if GetForegroundWindow() != hwnd {
+            return Err(anyhow!("Could not focus paste target"));
+        }
     }
+    Ok(())
 }

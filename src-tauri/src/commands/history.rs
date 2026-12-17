@@ -50,12 +50,7 @@ pub fn delete_history_item(app: AppHandle, id: String) -> Result<(), String> {
         repo::delete(&conn, &id).map_err(|e| e.to_string())?
     };
     if let Some(name) = wav {
-        if let Ok(dir) = app.path().app_local_data_dir() {
-            let p = dir.join("Recordings").join(name);
-            if p.exists() {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
+        cleanup::remove_wav(&app, &name);
     }
     Ok(())
 }

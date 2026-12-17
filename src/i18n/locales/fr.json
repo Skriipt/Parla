@@ -241,7 +241,7 @@
     "retentionSentenceB": "minute(s). 0 = supprimer immediatement.",
     "retentionSentenceC": "Supprimer uniquement les WAV apres",
     "retentionSentenceD": "jour(s).",
-    "retentionHelp": "Un seul mode actif a la fois (la suppression des transcriptions remplace la suppression audio-seule). Passage au demarrage + toutes les 24h.",
+    "retentionHelp": "Enregistrer supprime immédiatement les éléments expirés. Le nettoyage a aussi lieu au démarrage et toutes les 24 heures. La suppression des transcriptions est prioritaire.",
     "search": "Rechercher...",
     "selectedCount": "{{count}} selectionne(s)",
     "deselect": "Deselectionner",

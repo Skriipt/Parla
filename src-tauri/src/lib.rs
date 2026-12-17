@@ -36,7 +36,7 @@ use commands::recording::{
     cancel_recording, get_audio_meter, is_recording, list_audio_devices, start_recording,
     stop_recording, toggle_recording_from_ui, RecorderState,
 };
-use commands::streaming::{StreamingRegistryState, StreamingSessionState};
+use commands::streaming::StreamingRegistryState;
 use commands::settings::{
     close_to_tray_enabled, get_audio_resumption_delay, get_close_to_tray,
     get_cloud_transcription_timeout, get_dictation_language, get_selected_input_device,
@@ -162,12 +162,10 @@ pub fn run() {
         .manage(VadEngineState::default())
         .manage(CloudRegistryState::default())
         .manage(StreamingRegistryState::default())
-        .manage(StreamingSessionState::default())
         .manage(enhancement::service::EnhancementState::default())
         .manage(transcription::parakeet::ParakeetEngineState::default())
         .manage(power_mode::session::PowerSessionState::default())
         .manage(screen_context::service::ScreenContextState::default())
-        .manage(transcription::pipeline::HistorySessionState::default())
         // GgufModelManagerState + ParakeetModelManagerState sont enregistres
         // dans le setup() ci-dessous car ils ont besoin de l'AppHandle pour
         // resoudre AppLocalData.
@@ -428,8 +426,13 @@ pub fn run() {
             set_ui_language,
             reset_escape_hint,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                audio::mute::release_on_exit();
+            }
+        });
 }
 
 fn setup_hotkeys(app: AppHandle) {

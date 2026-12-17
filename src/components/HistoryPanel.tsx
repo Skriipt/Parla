@@ -67,21 +67,10 @@ export function HistoryPanel() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<string | null>(null);
   const [count, setCount] = useState<number | null>(null);
-  const [retention, setRetention] = useState<RetentionSettings>({
-    transcription_cleanup: false,
-    transcription_retention_minutes: 1440,
-    audio_cleanup: false,
-    audio_retention_days: 7,
-  });
   const [hasMore, setHasMore] = useState(false);
 
   useEffect(() => {
     refresh();
-    api
-      .getRetentionSettings()
-      .then(setRetention)
-      .catch(console.error);
-
     const unCreated = listen<string>("history:created", () => refresh());
     const unUpdated = listen<string>("history:updated", () => refresh());
     const unCleaned = listen("history:cleaned", () => refresh());
@@ -169,15 +158,6 @@ export function HistoryPanel() {
     const ids = selected.size > 0 ? [...selected] : items.map((i) => i.id);
     try {
       await api.exportHistoryCsv(ids);
-    } catch (e) {
-      console.error(e);
-    }
-  }
-
-  async function saveRetention(next: RetentionSettings) {
-    setRetention(next);
-    try {
-      await api.setRetentionSettings(next);
     } catch (e) {
       console.error(e);
     }
@@ -417,68 +397,108 @@ export function HistoryPanel() {
           </div>
         )}
 
-        <fieldset className="grid gap-2 rounded-md border p-3 text-xs">
-          <legend className="px-1 font-medium">{t("history.retention")}</legend>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={retention.transcription_cleanup}
-              onChange={(e) =>
-                saveRetention({
-                  ...retention,
-                  transcription_cleanup: e.target.checked,
-                })
-              }
-            />
-            {t("history.retentionSentenceA")}
-            <input
-              type="number"
-              min={0}
-              value={retention.transcription_retention_minutes}
-              onChange={(e) =>
-                saveRetention({
-                  ...retention,
-                  transcription_retention_minutes: Number(e.target.value) || 0,
-                })
-              }
-              className="h-7 w-20 rounded-md border border-input bg-background px-2 text-xs"
-            />
-            {t("history.retentionSentenceB")}
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={retention.audio_cleanup}
-              disabled={retention.transcription_cleanup}
-              onChange={(e) =>
-                saveRetention({
-                  ...retention,
-                  audio_cleanup: e.target.checked,
-                })
-              }
-            />
-            {t("history.retentionSentenceC")}
-            <input
-              type="number"
-              min={0}
-              value={retention.audio_retention_days}
-              onChange={(e) =>
-                saveRetention({
-                  ...retention,
-                  audio_retention_days: Number(e.target.value) || 0,
-                })
-              }
-              className="h-7 w-16 rounded-md border border-input bg-background px-2 text-xs"
-              disabled={retention.transcription_cleanup}
-            />
-            {t("history.retentionSentenceD")}
-          </label>
-          <p className="text-muted-foreground">
-            {t("history.retentionHelp")}
-          </p>
-        </fieldset>
+        <RetentionForm />
       </CardContent>
     </Card>
+  );
+}
+
+// Saving starts cleanup immediately. Keep intermediate edits (including
+// an empty input) local until the user submits a valid form.
+function RetentionForm() {
+  const { t } = useTranslation();
+  const [settings, setSettings] = useState<RetentionSettings | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    api.getRetentionSettings().then(setSettings).catch((e) => setError(String(e)));
+  }, []);
+
+  if (!settings) {
+    return error ? <p role="alert">{error}</p> : null;
+  }
+
+  async function save(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!settings || !dirty || saving) return;
+    if (!event.currentTarget.checkValidity()) return;
+    const data = new FormData(event.currentTarget);
+    const next = {
+      ...settings,
+      transcription_retention_minutes: Number(data.get("minutes") || NaN),
+      audio_retention_days: Number(data.get("days") || NaN),
+    };
+    if (!Number.isSafeInteger(next.transcription_retention_minutes) ||
+        !Number.isSafeInteger(next.audio_retention_days)) return;
+    setSaving(true);
+    setError("");
+    try {
+      await api.setRetentionSettings(next);
+      setSettings(next);
+      setDirty(false);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={save} onChange={() => setDirty(true)}>
+      <fieldset disabled={saving} className="grid gap-2 rounded-md border p-3 text-xs">
+        <legend className="px-1 font-medium">{t("history.retention")}</legend>
+        <div className="flex items-center gap-2">
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={settings.transcription_cleanup}
+              onChange={(e) => setSettings({ ...settings, transcription_cleanup: e.target.checked })}
+            />
+            {t("history.retentionSentenceA")}
+          </label>
+          <input
+            type="number"
+            name="minutes"
+            aria-label={t("history.retentionSentenceA")}
+            required
+            min={0}
+            max={Number.MAX_SAFE_INTEGER}
+            defaultValue={settings.transcription_retention_minutes}
+            className="h-7 w-20 rounded-md border border-input bg-background px-2 text-xs"
+          />
+          {t("history.retentionSentenceB")}
+        </div>
+        <div className="flex items-center gap-2">
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={settings.audio_cleanup}
+              disabled={settings.transcription_cleanup}
+              onChange={(e) => setSettings({ ...settings, audio_cleanup: e.target.checked })}
+            />
+            {t("history.retentionSentenceC")}
+          </label>
+          <input
+            type="number"
+            name="days"
+            aria-label={t("history.retentionSentenceC")}
+            required
+            min={0}
+            max={Number.MAX_SAFE_INTEGER}
+            defaultValue={settings.audio_retention_days}
+            className="h-7 w-16 rounded-md border border-input bg-background px-2 text-xs"
+          />
+          {t("history.retentionSentenceD")}
+        </div>
+        <p className="text-muted-foreground">{t("history.retentionHelp")}</p>
+        {error && <p role="alert" className="text-destructive">{error}</p>}
+        <Button type="submit" size="sm" className="justify-self-start" disabled={!dirty}>
+          {t(saving ? "common.saving" : "common.save")}
+        </Button>
+      </fieldset>
+    </form>
   );
 }
 

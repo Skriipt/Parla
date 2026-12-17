@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- History cleanup now runs when you save a valid retention period. Clearing or typing in the field no longer deletes entries. Pending transcriptions keep their audio until recognition finishes, and retries keep shared recordings until the last reference is removed.
+- Recording shortcuts keep their original trigger and mode until release. Overlapping shortcuts and Parla's own simulated Ctrl+V no longer interrupt or retrigger a dictation.
+- Failed starts no longer leave audio muted. Stopping or cancelling from the recorder panel releases dictation resources, and normal app exit restores outputs muted by Parla.
+- Streaming and local dictations now finalize through the same history and overlay cleanup. A cancelled stream leaves no pending entry, and a failed paste preserves the recognized text.
+- A new dictation can start once the previous one finishes processing. Each paste keeps its own target window and skips Ctrl+V if Windows cannot focus it.
+
 ## [0.6.3] - 2026-10-21
 
 ### Fixed

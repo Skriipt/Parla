@@ -241,7 +241,7 @@
     "retentionSentenceB": "minute(s). 0 = delete immediately.",
     "retentionSentenceC": "Delete only WAV files after",
     "retentionSentenceD": "day(s).",
-    "retentionHelp": "Only one mode active at a time (transcription deletion supersedes audio-only deletion). Runs at startup and every 24h.",
+    "retentionHelp": "Saving immediately deletes expired items. Cleanup also runs at startup and every 24 hours. Transcription cleanup takes priority over audio-only cleanup.",
     "search": "Search...",
     "selectedCount": "{{count}} selected",
     "deselect": "Deselect",

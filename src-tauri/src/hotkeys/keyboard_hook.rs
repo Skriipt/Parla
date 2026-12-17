@@ -37,8 +37,8 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 /// Touches modifier surveillees individuellement (legacy enum, conserve pour
@@ -76,11 +76,14 @@ impl HotkeyOption {
 /// Definition d'un trigger pour un slot (primary ou secondary). Sert a
 /// representer les trois cas user : pas de trigger, modifier-only, ou
 /// combo libre.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum HotkeyTrigger {
+    #[default]
     None,
-    Modifier { option: HotkeyOption },
+    Modifier {
+        option: HotkeyOption,
+    },
     Combo {
         vk: u32,
         ctrl: bool,
@@ -88,12 +91,6 @@ pub enum HotkeyTrigger {
         shift: bool,
         win: bool,
     },
-}
-
-impl Default for HotkeyTrigger {
-    fn default() -> Self {
-        HotkeyTrigger::None
-    }
 }
 
 impl HotkeyTrigger {
@@ -211,23 +208,19 @@ pub fn set_power_shortcut_count(n: usize) {
 fn power_mode_digit_index(vk: u32) -> Option<usize> {
     match vk {
         0x31..=0x39 => Some((vk - 0x31) as usize), // '1'..'9' -> 0..8
-        0x30 => Some(9),                            // '0' -> 10e profil
+        0x30 => Some(9),                           // '0' -> 10e profil
         _ => None,
     }
 }
 
 #[allow(dead_code)] // certains champs uniquement utilises sous cfg(windows)
 struct WatchedKeys {
-    primary: HotkeyTrigger,
-    secondary: HotkeyTrigger,
+    triggers: [HotkeyTrigger; 2],
     /// Etat courant (down/up) pour chaque VK (0..255). Utilise par les
     /// triggers Combo qui doivent verifier les modifiers presents.
     key_state: [bool; 256],
-    /// Slot actuellement en train de fire (au hold). Utile pour emettre
-    /// le bon Released meme si un Combo se "casse" car un modifier est
-    /// relache avant le VK final.
-    primary_pressed: bool,
-    secondary_pressed: bool,
+    /// Keep the original trigger until release, even across a settings change.
+    held: [Option<HotkeyTrigger>; 2],
     /// Timestamp du dernier LCtrl DOWN - filtre AltGr.
     last_lctrl_down: Option<Instant>,
     /// Indique qu'un RAlt DOWN a ete drop comme AltGr -> il faut drop
@@ -239,10 +232,8 @@ struct WatchedKeys {
     /// Raccourci d'annulation personnalise. `None` = comportement par
     /// defaut double-Echap (gere par HotkeyManager via EscapePressed).
     cancel: HotkeyTrigger,
-    /// VK final d'un combo utilitaire / cancel consomme au KeyDown : le
-    /// KeyUp correspondant est consomme aussi pour que l'app cible ne
-    /// voie jamais une touche "relachee sans avoir ete pressee".
-    consumed_vk: Option<u32>,
+    /// Also swallow auto-repeat and key-up for each consumed shortcut.
+    consumed: [bool; 256],
 }
 
 #[cfg(windows)]
@@ -253,6 +244,33 @@ struct HookContext {
 
 #[cfg(windows)]
 static HOOK_CONTEXT: OnceLock<HookContext> = OnceLock::new();
+
+#[cfg(windows)]
+impl HookContext {
+    fn new(
+        tx: mpsc::Sender<HotkeyEvent>,
+        triggers: [HotkeyTrigger; 2],
+        utilities: Vec<(UtilityAction, HotkeyTrigger)>,
+        cancel: HotkeyTrigger,
+    ) -> Self {
+        Self {
+            tx,
+            watched: Mutex::new(WatchedKeys {
+                triggers,
+                key_state: [false; 256],
+                held: [None; 2],
+                last_lctrl_down: None,
+                altgr_in_progress: false,
+                utilities: utilities
+                    .into_iter()
+                    .filter(|(_, t)| !matches!(t, HotkeyTrigger::None))
+                    .collect(),
+                cancel,
+                consumed: [false; 256],
+            }),
+        }
+    }
+}
 
 /// Installe le hook clavier bas niveau dans un thread dedie.
 /// Retourne le receiver des evenements. Le hook vit jusqu'a la fin du
@@ -272,24 +290,12 @@ pub fn install_hook(
 
     #[cfg(windows)]
     {
-        let _ = HOOK_CONTEXT.set(HookContext {
+        let _ = HOOK_CONTEXT.set(HookContext::new(
             tx,
-            watched: Mutex::new(WatchedKeys {
-                primary,
-                secondary,
-                key_state: [false; 256],
-                primary_pressed: false,
-                secondary_pressed: false,
-                last_lctrl_down: None,
-                altgr_in_progress: false,
-                utilities: utilities
-                    .into_iter()
-                    .filter(|(_, t)| !matches!(t, HotkeyTrigger::None))
-                    .collect(),
-                cancel,
-                consumed_vk: None,
-            }),
-        });
+            [primary, secondary],
+            utilities,
+            cancel,
+        ));
         let _ = std::thread::Builder::new()
             .name("parla-hotkey-hook".into())
             .spawn(run_hook_thread);
@@ -309,12 +315,7 @@ pub fn update_watched(primary: HotkeyTrigger, secondary: HotkeyTrigger) {
     {
         if let Some(ctx) = HOOK_CONTEXT.get() {
             let mut g = ctx.watched.lock();
-            // Reset les flags pressed pour eviter qu'un Released orphan
-            // ne fire avec un nouveau slot.
-            g.primary_pressed = false;
-            g.secondary_pressed = false;
-            g.primary = primary;
-            g.secondary = secondary;
+            g.triggers = [primary, secondary];
             info!(
                 primary = ?primary,
                 secondary = ?secondary,
@@ -336,7 +337,6 @@ pub fn update_utilities(utilities: Vec<(UtilityAction, HotkeyTrigger)>, cancel: 
     {
         if let Some(ctx) = HOOK_CONTEXT.get() {
             let mut g = ctx.watched.lock();
-            g.consumed_vk = None;
             g.utilities = utilities
                 .into_iter()
                 .filter(|(_, t)| !matches!(t, HotkeyTrigger::None))
@@ -393,11 +393,7 @@ fn run_hook_thread() {
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn low_level_proc(
-    n_code: i32,
-    w_param: WPARAM,
-    l_param: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn low_level_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     if n_code >= 0 {
         let info = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
         let vk = info.vkCode;
@@ -407,7 +403,7 @@ unsafe extern "system" fn low_level_proc(
 
         if is_down || is_up {
             if let Some(ctx) = HOOK_CONTEXT.get() {
-                if handle_key(ctx, vk, is_down) {
+                if handle_key(ctx, vk, is_down, info.dwExtraInfo) {
                     // Evenement consomme (Alt+chiffre Power Mode) : on ne le
                     // propage pas a l'app cible, sinon le chiffre serait tape
                     // dans le document sous le curseur.
@@ -443,7 +439,12 @@ const VK_ESCAPE: u32 = 0x1B;
 /// retournent `false` pour preserver le comportement historique (l'app
 /// recoit bien la touche).
 #[cfg(windows)]
-fn handle_key(ctx: &HookContext, vk: u32, is_down: bool) -> bool {
+fn handle_key(ctx: &HookContext, vk: u32, is_down: bool, extra_info: usize) -> bool {
+    // Parla's own Ctrl+V must reach the target without firing a Ctrl
+    // recording shortcut or recursively triggering Paste Last.
+    if extra_info == crate::paste::PASTE_INPUT_TAG {
+        return false;
+    }
     let now = Instant::now();
     let mut watched = ctx.watched.lock();
     let idx = vk as usize & 0xFF;
@@ -471,21 +472,23 @@ fn handle_key(ctx: &HookContext, vk: u32, is_down: bool) -> bool {
         }
     }
 
-    // KeyUp du VK final d'un combo consomme au KeyDown : consomme aussi.
-    if !is_down && watched.consumed_vk == Some(vk) {
-        watched.consumed_vk = None;
+    if watched.consumed[idx] {
+        watched.consumed[idx] = is_down;
         return true;
+    }
+    if is_down && was_down {
+        return false;
     }
 
     // Raccourci d'annulation personnalise : uniquement pendant un
     // enregistrement (VoiceInk : monitor actif tant que le recorder est
     // visible). Quand il est configure, il remplace le double-Echap.
-    if is_down && !was_down && is_recording_active() {
+    if is_down && is_recording_active() {
         let mods_now = current_modifiers(&watched.key_state);
         if !matches!(watched.cancel, HotkeyTrigger::None)
             && trigger_matches(watched.cancel, vk, mods_now)
         {
-            watched.consumed_vk = Some(vk);
+            watched.consumed[idx] = true;
             let _ = ctx.tx.send(HotkeyEvent::CancelRequested { timestamp: now });
             return true;
         }
@@ -493,7 +496,7 @@ fn handle_key(ctx: &HookContext, vk: u32, is_down: bool) -> bool {
 
     // Raccourcis utilitaires globaux (VoiceInk ShortcutMonitor : evenement
     // supprime quand un raccourci matche). Une fire par pression physique.
-    if is_down && !was_down && !watched.utilities.is_empty() {
+    if is_down && !watched.utilities.is_empty() {
         let mods_now = current_modifiers(&watched.key_state);
         let hit = watched
             .utilities
@@ -501,14 +504,14 @@ fn handle_key(ctx: &HookContext, vk: u32, is_down: bool) -> bool {
             .find(|(_, t)| trigger_matches(*t, vk, mods_now))
             .map(|(a, _)| *a);
         if let Some(action) = hit {
-            watched.consumed_vk = Some(vk);
+            watched.consumed[idx] = true;
             let _ = ctx.tx.send(HotkeyEvent::Utility { action });
             return true;
         }
     }
 
     // Escape pour double-tap cancel - independant des triggers.
-    if vk == VK_ESCAPE && is_down && !was_down {
+    if vk == VK_ESCAPE && is_down {
         let _ = ctx.tx.send(HotkeyEvent::EscapePressed { timestamp: now });
         return false;
     }
@@ -520,61 +523,46 @@ fn handle_key(ctx: &HookContext, vk: u32, is_down: bool) -> bool {
     // applicatifs, et on laisse passer si le chiffre correspond deja a un
     // hotkey record configure (pour ne pas hijacker le raccourci de l'user).
     let count = POWER_SHORTCUT_COUNT.load(Ordering::Relaxed);
-    if count > 0 && is_down && !was_down {
+    if count > 0 && is_down {
         if let Some(index) = power_mode_digit_index(vk) {
             let mods = current_modifiers(&watched.key_state);
             let is_alt_only = mods.alt && !mods.ctrl && !mods.shift && !mods.win;
-            let clashes_trigger = trigger_matches(watched.primary, vk, mods)
-                || trigger_matches(watched.secondary, vk, mods);
+            let clashes_trigger = watched
+                .triggers
+                .iter()
+                .any(|&t| trigger_matches(t, vk, mods));
             if is_alt_only && !clashes_trigger && index < count {
+                watched.consumed[idx] = true;
                 let _ = ctx.tx.send(HotkeyEvent::SelectPowerMode { index });
                 return true;
             }
         }
     }
 
-    // Match du VK contre les deux slots. Important : on teste primary
-    // ET secondary, on n'arrete pas au premier match (l'utilisateur
-    // peut configurer deux triggers qui partagent un VK terminal mais
-    // avec des modifiers differents - cas rare mais autorise).
-    let primary = watched.primary;
-    let secondary = watched.secondary;
     let mods = current_modifiers(&watched.key_state);
-
-    let primary_matches = trigger_matches(primary, vk, mods);
-    let secondary_matches = trigger_matches(secondary, vk, mods);
-
-    // Pour un Combo, un Pressed fire UNIQUEMENT quand le VK final tombe
-    // ET tous les modifiers requis sont down. Un Released fire quand le
-    // VK final remonte OU n'importe quel modifier requis remonte
-    // (sinon on serait bloque en hold).
-
-    if primary_matches && is_down && !watched.primary_pressed {
-        watched.primary_pressed = true;
-        let _ = ctx.tx.send(HotkeyEvent::Pressed {
-            slot: HotkeySlot::Primary,
-            timestamp: now,
-        });
-    } else if watched.primary_pressed && release_check(primary, vk, is_down, mods) {
-        watched.primary_pressed = false;
-        let _ = ctx.tx.send(HotkeyEvent::Released {
-            slot: HotkeySlot::Primary,
-            timestamp: now,
-        });
-    }
-
-    if secondary_matches && is_down && !watched.secondary_pressed {
-        watched.secondary_pressed = true;
-        let _ = ctx.tx.send(HotkeyEvent::Pressed {
-            slot: HotkeySlot::Secondary,
-            timestamp: now,
-        });
-    } else if watched.secondary_pressed && release_check(secondary, vk, is_down, mods) {
-        watched.secondary_pressed = false;
-        let _ = ctx.tx.send(HotkeyEvent::Released {
-            slot: HotkeySlot::Secondary,
-            timestamp: now,
-        });
+    for (i, slot) in [HotkeySlot::Primary, HotkeySlot::Secondary]
+        .into_iter()
+        .enumerate()
+    {
+        let trigger = watched.triggers[i];
+        let event = match watched.held[i] {
+            Some(held) if release_check(held, vk, is_down, mods) => {
+                watched.held[i] = None;
+                HotkeyEvent::Released {
+                    slot,
+                    timestamp: now,
+                }
+            }
+            None if is_down && trigger_matches(trigger, vk, mods) => {
+                watched.held[i] = Some(trigger);
+                HotkeyEvent::Pressed {
+                    slot,
+                    timestamp: now,
+                }
+            }
+            _ => continue,
+        };
+        let _ = ctx.tx.send(event);
     }
 
     // Aucun evenement Power Mode consomme : on laisse la touche se propager.
@@ -655,7 +643,9 @@ pub fn vk_name(vk: u32) -> String {
         return f.to_string();
     }
     if (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk) {
-        return char::from_u32(vk).map(|c| c.to_string()).unwrap_or_default();
+        return char::from_u32(vk)
+            .map(|c| c.to_string())
+            .unwrap_or_default();
     }
     if (0x70..=0x87).contains(&vk) {
         return format!("F{}", vk - 0x70 + 1);
@@ -740,7 +730,61 @@ fn release_check(trigger: HotkeyTrigger, vk: u32, is_down: bool, mods: Modifiers
 
 #[cfg(test)]
 mod tests {
-    use super::{power_mode_digit_index, trigger_label, vk_name, HotkeyOption, HotkeyTrigger};
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn live_reconfiguration_preserves_release_and_ignores_our_own_paste() {
+        let (tx, rx) = mpsc::channel();
+        let ctrl = HotkeyTrigger::Modifier {
+            option: HotkeyOption::LeftCtrl,
+        };
+        let ctx = HookContext::new(tx, [ctrl, HotkeyTrigger::None], vec![], HotkeyTrigger::None);
+        handle_key(&ctx, VK_LCONTROL, true, 0);
+        ctx.watched.lock().triggers[0] = HotkeyTrigger::None;
+        for (vk, down) in [
+            (VK_LCONTROL, true),
+            (0x56, true),
+            (0x56, false),
+            (VK_LCONTROL, false),
+        ] {
+            assert!(!handle_key(&ctx, vk, down, crate::paste::PASTE_INPUT_TAG));
+        }
+        assert!(matches!(rx.try_recv(), Ok(HotkeyEvent::Pressed { .. })));
+        assert!(rx.try_recv().is_err());
+        handle_key(&ctx, VK_LCONTROL, false, 0);
+        assert!(matches!(rx.try_recv(), Ok(HotkeyEvent::Released { .. })));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlapping_utilities_consume_repeats_and_releases() {
+        let (tx, rx) = mpsc::channel();
+        let key = |vk| HotkeyTrigger::Combo {
+            vk,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+        };
+        let ctx = HookContext::new(
+            tx,
+            [HotkeyTrigger::None; 2],
+            vec![
+                (UtilityAction::OpenHistory, key(0x70)),
+                (UtilityAction::CopyLastTranscription, key(0x71)),
+            ],
+            HotkeyTrigger::None,
+        );
+        for vk in [0x70, 0x71] {
+            assert!(handle_key(&ctx, vk, true, 0));
+        }
+        for vk in [0x70, 0x71] {
+            assert!(handle_key(&ctx, vk, true, 0));
+            assert!(handle_key(&ctx, vk, false, 0));
+        }
+        assert_eq!(rx.try_iter().count(), 2);
+    }
 
     #[test]
     fn trigger_label_formats_combo_and_modifier() {
@@ -778,25 +822,16 @@ mod tests {
     }
 
     #[test]
-    fn digit_index_maps_top_row_1_to_9() {
-        // '1'..'9' (VK 0x31..0x39) -> index 0..8 (VoiceInk selectPowerMode1..9).
+    fn digit_index_only_maps_the_top_row_in_shortcut_order() {
         for (vk, expected) in (0x31u32..=0x39).zip(0usize..) {
             assert_eq!(power_mode_digit_index(vk), Some(expected));
         }
-    }
-
-    #[test]
-    fn digit_index_maps_zero_to_tenth_slot() {
         // '0' (VK 0x30) adresse le 10e profil -> index 9 (selectPowerMode10).
         assert_eq!(power_mode_digit_index(0x30), Some(9));
-    }
-
-    #[test]
-    fn digit_index_ignores_numpad_and_other_keys() {
         // Pave numerique (0x60-0x69) ignore pour ne pas capter les Alt-codes.
         assert_eq!(power_mode_digit_index(0x60), None); // Numpad 0
         assert_eq!(power_mode_digit_index(0x69), None); // Numpad 9
-        // Lettres et autres VK non concernes.
+                                                        // Lettres et autres VK non concernes.
         assert_eq!(power_mode_digit_index(0x41), None); // 'A'
         assert_eq!(power_mode_digit_index(0x1B), None); // Escape
     }
